@@ -13,7 +13,9 @@ def sync_server_time(client) -> dict:
     """
     url = f"{HOST}/eams/stdElectCourse!innerIndex.action?projectId=1"
     t0 = time.perf_counter()
-    resp = client.ids.head(url, headers=client.headers)
+    # Do not follow the CAS redirect: the Date header from the EAMS response is
+    # sufficient and this avoids an unnecessary extra request.
+    resp = client.ids.head(url, headers=client.headers, allow_redirects=False)
     t1 = time.perf_counter()
     rtt = t1 - t0
 
@@ -22,6 +24,8 @@ def sync_server_time(client) -> dict:
         raise Exception("Server did not return Date header")
 
     server_time = parsedate_to_datetime(date_header)
+    if server_time.tzinfo is None:
+        server_time = server_time.replace(tzinfo=timezone.utc)
     server_time += timedelta(seconds=rtt / 2)
     local_time = datetime.now(timezone.utc)
     offset = server_time - local_time

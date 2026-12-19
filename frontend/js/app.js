@@ -6,6 +6,7 @@
   let electionState = {}; // id -> { courses, selectedCourse, query, loaded }
   let configLoaded = false;
   let saveTimer = null;
+  let preferredElectionId = null;
 
   // DOM helpers
   const $ = (sel) => document.querySelector(sel);
@@ -29,6 +30,12 @@
     line.append(spanTime, spanMsg);
     terminal.appendChild(line);
     terminal.scrollTop = terminal.scrollHeight;
+  }
+
+  function handleAuthError(e) {
+    if (e && e.status === 401) {
+      updateLoginStatus({ logged_in: false });
+    }
   }
 
   function updateLoginStatus(me) {
@@ -90,8 +97,10 @@
       if (me.username && !($("#username").value || "").trim()) {
         $("#username").value = me.username;
       }
+      return me;
     } catch (e) {
       addLog("error", "获取登录状态失败: " + e.message);
+      return null;
     }
   }
 
@@ -105,7 +114,7 @@
         $("#max-retries").value = cfg.max_retries;
       if (cfg.target_server_time) {
         const d = new Date(cfg.target_server_time);
-        if (!isNaN(d.getTime())) {
+        if (!isNaN(d.getTime()) && d.getTime() > Date.now()) {
           Countdown.els.input.value = Countdown.formatLocalInput(d);
           Countdown.setTarget(d);
         }
@@ -115,10 +124,13 @@
       }
       configLoaded = true;
       // Try to restore active election from config
-      if (cfg.election_id && electionNames[cfg.election_id]) {
-        activeElectionId = cfg.election_id;
-        renderElectionTabs();
-        await switchElection(cfg.election_id, false);
+      if (cfg.election_id) {
+        preferredElectionId = cfg.election_id;
+        if (electionNames[cfg.election_id]) {
+          activeElectionId = cfg.election_id;
+          renderElectionTabs();
+          await switchElection(cfg.election_id, false);
+        }
       }
     } catch (e) {
       console.error("load config failed", e);
@@ -135,6 +147,13 @@
       if (activeElectionId && !electionNames[activeElectionId]) {
         activeElectionId = null;
       }
+      if (
+        !activeElectionId &&
+        preferredElectionId &&
+        electionNames[preferredElectionId]
+      ) {
+        activeElectionId = preferredElectionId;
+      }
       if (!activeElectionId && Object.keys(elections).length > 0) {
         activeElectionId = Object.values(elections)[0];
       }
@@ -144,6 +163,7 @@
       }
       addLog("success", `已加载 ${Object.keys(elections).length} 个选课批次`);
     } catch (e) {
+      handleAuthError(e);
       addLog("error", "获取选课批次失败: " + e.message);
     }
   }
@@ -208,6 +228,7 @@
         );
       }
     } catch (e) {
+      handleAuthError(e);
       addLog("error", "加载课程失败: " + e.message);
       if (activeElectionId === electionId) renderCourses();
     }
@@ -238,8 +259,11 @@
       return text.includes(search);
     });
     if (filtered.length === 0) {
-      tbody.innerHTML =
-        '<tr><td colspan="5" class="text-muted" style="text-align:center;">无匹配课程</td></tr>';
+      const emptyText =
+        state.courses.length === 0
+          ? "当前批次暂无可选课程（可能尚未开放选课）"
+          : "无匹配课程";
+      tbody.innerHTML = `<tr><td colspan="5" class="text-muted" style="text-align:center;">${emptyText}</td></tr>`;
       $("#btn-add-course-node").disabled = true;
       return;
     }
@@ -309,6 +333,7 @@
         `时间同步完成，偏移 ${(result.offset_ms / 1000).toFixed(2)}s`
       );
     } catch (e) {
+      handleAuthError(e);
       addLog("error", "时间同步失败: " + e.message);
     } finally {
       $("#btn-sync").disabled = false;
@@ -327,7 +352,11 @@
 
     let targetStr = null;
     const target = Countdown.getInputTarget();
-    if (target && !isNaN(target.getTime())) {
+    if (target) {
+      if (target.getTime() <= Date.now()) {
+        addLog("error", "目标时间已过，请重新设置目标时间");
+        return;
+      }
       targetStr = target.toISOString();
     }
 
@@ -354,6 +383,7 @@
         Countdown.resetDisplay();
       }
     } catch (e) {
+      handleAuthError(e);
       addLog("error", "启动任务失败: " + e.message);
       pollStatus();
     }
@@ -412,6 +442,9 @@
       updateLoginStatus({ logged_in: true, username: result.username });
       $("#password").value = "";
       addLog("success", "登录成功");
+      electionState = {};
+      activeElectionId = null;
+      await loadElections();
     } catch (e) {
       addLog("error", "登录失败: " + e.message);
     } finally {
@@ -423,6 +456,14 @@
     try {
       await API.logout();
       updateLoginStatus({ logged_in: false });
+      elections = {};
+      electionNames = {};
+      electionState = {};
+      activeElectionId = null;
+      preferredElectionId = null;
+      renderElectionTabs();
+      renderCourses();
+      $("#btn-add-course-node").disabled = true;
       addLog("warn", "已退出登录");
     } catch (e) {
       addLog("error", "退出失败: " + e.message);
@@ -470,16 +511,23 @@
       }
     });
 
-    loadMe();
-    API.getVerifySsl()
-      .then((r) => {
-        $("#verify-ssl").checked = r.enabled;
-      })
-      .catch(() => {});
-    API.getDemo()
-      .then((r) => updateDemoUI(r.enabled))
-      .catch(() => {});
-    loadElections().then(() => loadConfig());
+    Promise.all([
+      API.getVerifySsl().catch(() => null),
+      API.getDemo().catch(() => null),
+      loadMe(),
+    ]).then(async ([ssl, demo, me]) => {
+      if (ssl) $("#verify-ssl").checked = ssl.enabled;
+      if (demo) updateDemoUI(demo.enabled);
+      const canLoadElections =
+        (me && me.logged_in) || (demo && demo.enabled);
+      if (canLoadElections) {
+        await loadElections();
+      } else {
+        renderElectionTabs();
+        renderCourses();
+      }
+      await loadConfig();
+    });
 
     // Event listeners
     $("#btn-demo-toggle").onclick = toggleDemo;
@@ -524,7 +572,13 @@
     $("#interval").onchange = scheduleSaveConfig;
     $("#threads-interval").onchange = scheduleSaveConfig;
     $("#max-retries").onchange = scheduleSaveConfig;
-    Countdown.els.input.onchange = scheduleSaveConfig;
+    const onTargetChange = () => {
+      const target = Countdown.getInputTarget();
+      Countdown.setTarget(target);
+      scheduleSaveConfig();
+    };
+    Countdown.els.input.oninput = onTargetChange;
+    Countdown.els.input.onchange = onTargetChange;
 
     // Default target time: 5 minutes from now
     const initTarget = new Date(Date.now() + 5 * 60 * 1000);

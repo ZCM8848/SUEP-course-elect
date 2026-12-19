@@ -20,13 +20,16 @@
     },
 
     setOffset(ms) {
-      this.offsetMs = ms || 0;
+      this.offsetMs = Number(ms) || 0;
       const sign = this.offsetMs >= 0 ? "+" : "";
       this.els.offset.textContent = `${sign}${(this.offsetMs / 1000).toFixed(
         2
       )}s`;
       if (this.targetDate) {
         this.updateLocalTrigger();
+      }
+      if (this.active) {
+        this.update();
       }
     },
 
@@ -52,7 +55,8 @@
     getInputTarget() {
       const val = this.els.input.value;
       if (!val) return null;
-      return new Date(val);
+      const d = new Date(val);
+      return isNaN(d.getTime()) ? null : d;
     },
 
     start(d) {
@@ -83,14 +87,22 @@
       if (!this.targetDate) return;
       const now = Date.now();
       const triggerLocal = this.targetDate.getTime() - this.offsetMs;
-      let diff = triggerLocal - now;
-      if (diff < 0) diff = 0;
+      const diff = triggerLocal - now;
+
+      if (diff <= 0) {
+        this.els.h.textContent = "00";
+        this.els.m.textContent = "00";
+        this.els.s.textContent = "00";
+        this.els.ms.textContent = ".000";
+        this.stop();
+        return;
+      }
 
       const totalSeconds = Math.floor(diff / 1000);
       const hours = Math.floor(totalSeconds / 3600);
       const minutes = Math.floor((totalSeconds % 3600) / 60);
       const seconds = totalSeconds % 60;
-      const ms = diff % 1000;
+      const ms = Math.floor(diff % 1000);
 
       this.els.h.textContent = this.pad(hours);
       this.els.m.textContent = this.pad(minutes);
@@ -118,7 +130,8 @@
       const da = this.pad(d.getDate());
       const h = this.pad(d.getHours());
       const mi = this.pad(d.getMinutes());
-      return `${y}-${mo}-${da}T${h}:${mi}`;
+      const s = this.pad(d.getSeconds());
+      return `${y}-${mo}-${da}T${h}:${mi}:${s}`;
     },
   };
 

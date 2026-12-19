@@ -9,6 +9,7 @@ class Scheduler:
 
     def schedule(self, target_monotonic: float, callback):
         """Wait until target_monotonic time, then call callback()."""
+        self.stop()
         self._stop.clear()
 
         def run():

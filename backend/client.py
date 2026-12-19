@@ -8,7 +8,7 @@ import _jsonnet
 import pandas as pd
 from lxml import etree
 
-from ids import IdsAuth
+from ids import IdsAuth, SessionExpiredError
 
 HEADERS = {
     "User-Agent": (
@@ -19,6 +19,9 @@ HEADERS = {
 }
 
 HOST = "https://jw.shiep.edu.cn"
+# IDS only accepts this exact registered service identifier (http scheme);
+# changing it to https causes "应用未注册". The login POST and all EAMS API
+# requests themselves still go over HTTPS.
 SERVICE = "http://jw.shiep.edu.cn/eams/login.action"
 
 
@@ -30,25 +33,40 @@ class CourseElectClient:
 
     def load_cookies(self) -> bool:
         """Try to restore session from cookies.txt or cookies.json."""
+        cookies = None
         if os.path.exists("cookies.txt"):
-            with open("cookies.txt", "r") as f:
-                cookies = {
-                    i.split("=")[0]: i.split("=")[1]
-                    for i in f.read().split(";")
-                    if "=" in i
-                }
-            self.ids = IdsAuth(cookies)
-        elif os.path.exists("cookies.json"):
-            with open("cookies.json", "r") as f:
-                cookies = json.load(f)
+            try:
+                with open("cookies.txt", "r", encoding="utf-8") as f:
+                    raw = f.read()
+                parsed = {}
+                for part in raw.split(";"):
+                    if "=" in part:
+                        key, value = part.split("=", 1)
+                        key = key.strip()
+                        if key:
+                            parsed[key] = value.strip()
+                if parsed:
+                    cookies = parsed
+            except OSError:
+                cookies = None
+        if cookies is None and os.path.exists("cookies.json"):
+            try:
+                with open("cookies.json", "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict) and loaded:
+                    cookies = loaded
+            except (OSError, ValueError):
+                cookies = None
+
+        if cookies:
             self.ids = IdsAuth(cookies)
         return self.ids.ok
 
     def save_cookies(self):
         cookies = self.ids.cookies
-        with open("cookies.txt", "w") as f:
+        with open("cookies.txt", "w", encoding="utf-8") as f:
             f.write(";".join([f"{k}={v}" for k, v in cookies.items()]))
-        with open("cookies.json", "w") as f:
+        with open("cookies.json", "w", encoding="utf-8") as f:
             json.dump(cookies, f)
 
     def login(self, username: str, password: str) -> bool:
@@ -68,6 +86,30 @@ class CourseElectClient:
     def is_logged_in(self) -> bool:
         return self.ids.ok
 
+    @staticmethod
+    def _is_login_page(text: str) -> bool:
+        return "casLoginForm" in text or "authserver/login" in text
+
+    def _mark_session_expired(self):
+        self.ids.ok = False
+        raise SessionExpiredError("会话已过期，请重新登录")
+
+    def _eams_request(self, method: str, path: str, **kwargs):
+        resp = self.ids.request(
+            method,
+            f"{HOST}{path}",
+            headers=kwargs.pop("headers", self.headers),
+            allow_redirects=False,
+            **kwargs,
+        )
+        if resp.status_code in (301, 302, 303, 307, 308):
+            location = resp.headers.get("Location", "") or ""
+            if "authserver/login" in location or "ids.shiep" in location:
+                self._mark_session_expired()
+        if resp.status_code == 401:
+            self._mark_session_expired()
+        return resp
+
     def get_elections(self) -> dict[str, str]:
         """Find all available election profile {names:ids}."""
         if self.demo:
@@ -76,18 +118,25 @@ class CourseElectClient:
                 "2026-2027-1 通识选修课": "demo-general-elective",
                 "2026-2027-1 交叉融合课": "demo-cross-disciplinary",
             }
-        resp = self.ids.get(
-            f"{HOST}/eams/stdElectCourse!innerIndex.action?projectId=1",
-            headers=self.headers,
+        resp = self._eams_request(
+            "GET",
+            "/eams/stdElectCourse!innerIndex.action",
+            params={"projectId": "1"},
         )
         if resp.status_code != 200:
             raise Exception("Failed to get election profile ids.")
+        if self._is_login_page(resp.text):
+            self._mark_session_expired()
         e = etree.HTML(resp.text)
-        election_names = e.xpath(
-            '//body/div[@class="ajax_container"]/div/h2/text()'
+        election_names = (
+            e.xpath('//body/div[@class="ajax_container"]/div/h2/text()')
+            if e is not None
+            else []
         )
-        election_urls = e.xpath(
-            '//body/div[@class="ajax_container"]/div/div/a/@href'
+        election_urls = (
+            e.xpath('//body/div[@class="ajax_container"]/div/div/a/@href')
+            if e is not None
+            else []
         )
         election_ids = [
             i.split("?")[-1].replace("electionProfile.id=", "")
@@ -121,66 +170,103 @@ class CourseElectClient:
         ],
     }
 
-    def get_courses(self, e_id: str) -> list[dict]:
-        """Get the course list."""
+    def get_courses(
+        self, e_id: str, semester_info: dict | None = None
+    ) -> list[dict]:
+        """Get the course list.
+
+        EAMS requires the election profile page to be visited in the same
+        session before data.action is requested for that profile.
+        """
         if self.demo:
             return self._DEMO_COURSES.get(e_id, [])
-        resp = self.ids.get(
-            f"{HOST}/eams/stdElectCourse!data.action",
+        if semester_info is None:
+            semester_info = self.get_semester_info(e_id)
+        resp = self._eams_request(
+            "GET",
+            "/eams/stdElectCourse!data.action",
             params={"profileId": e_id},
-            headers=self.headers,
         )
         if resp.status_code != 200:
             raise Exception("Failed to get course list.")
         dat = resp.text  # format: javascript code
-        dat = dat[dat.find("[") : dat.rfind("]") + 1]  # js object
-        return json.loads(_jsonnet.evaluate_snippet("snippet", dat))
+        if self._is_login_page(dat):
+            self._mark_session_expired()
+        start = dat.find("[")
+        end = dat.rfind("]")
+        if start < 0 or end < start:
+            raise Exception("Failed to parse course list.")
+        try:
+            return json.loads(_jsonnet.evaluate_snippet("snippet", dat[start : end + 1]))
+        except Exception as e:
+            raise Exception(f"Failed to parse course list: {e}") from e
 
     def get_semester_info(self, e_id: str) -> dict:
-        """Get semester info."""
-        resp = self.ids.get(
-            f"{HOST}/eams/stdElectCourse!defaultPage.action",
+        """Get semester info and establish the election profile session."""
+        if self.demo:
+            return {}
+        resp = self._eams_request(
+            "GET",
+            "/eams/stdElectCourse!defaultPage.action",
             params={"electionProfile.id": e_id},
-            headers=self.headers,
         )
         if resp.status_code != 200:
             raise Exception("Failed to get semester info.")
+        if self._is_login_page(resp.text):
+            self._mark_session_expired()
         e = etree.HTML(resp.text)
-        qr_script_url = e.xpath('//*[@id="qr_script"]/@src')
+        qr_script_url = (
+            e.xpath('//*[@id="qr_script"]/@src') if e is not None else []
+        )
         if len(qr_script_url) == 0:
             raise Exception("Failed to get semester info.")
-        params = {
-            i.split("=")[0]: i.split("=")[1]
-            for i in qr_script_url[0].split("?")[-1].split("&")
-            if "=" in i
-        }
+        params = {}
+        for part in qr_script_url[0].split("?")[-1].split("&"):
+            if "=" in part:
+                key, value = part.split("=", 1)
+                params[key] = value
+        if not params:
+            raise Exception("Failed to get semester info.")
         return params
 
     def get_courses_status(self, params: dict) -> dict:
         """Get courses status."""
-        resp = self.ids.get(
-            f"{HOST}/eams/stdElectCourse!queryStdCount.action",
+        resp = self._eams_request(
+            "GET",
+            "/eams/stdElectCourse!queryStdCount.action",
             params=params,
-            headers=self.headers,
         )
         if resp.status_code != 200:
             raise Exception("Failed to get course status.")
         dat = resp.text  # format: javascript code
-        dat = dat[dat.find("{") : dat.rfind("}") + 1]  # js object
-        return json.loads(_jsonnet.evaluate_snippet("snippet", dat))
+        if self._is_login_page(dat):
+            self._mark_session_expired()
+        start = dat.find("{")
+        end = dat.rfind("}")
+        if start < 0 or end < start:
+            raise Exception("Failed to parse course status.")
+        try:
+            return json.loads(_jsonnet.evaluate_snippet("snippet", dat[start : end + 1]))
+        except Exception as e:
+            raise Exception(f"Failed to parse course status: {e}") from e
 
     def head_election(self, e_id: str):
         if self.demo:
             return
-        self.ids.head(
-            f"{HOST}/eams/stdElectCourse!innerIndex.action?projectId=1",
-            headers=self.headers,
+        resp = self._eams_request(
+            "HEAD",
+            "/eams/stdElectCourse!innerIndex.action",
+            params={"projectId": "1"},
         )
-        self.ids.head(
-            f"{HOST}/eams/stdElectCourse!defaultPage.action",
+        if resp.status_code != 200:
+            raise Exception("Failed to warm election session.")
+        resp = self._eams_request(
+            "HEAD",
+            "/eams/stdElectCourse!defaultPage.action",
             params={"electionProfile.id": e_id},
-            headers=self.headers,
         )
+        if resp.status_code != 200:
+            raise Exception("Failed to warm election session.")
 
     def elect_course(self, course_id: str, e_id: str) -> list:
         """Elect a course.
@@ -208,18 +294,28 @@ class CourseElectClient:
             allow_redirects=False,
         )
 
+        if resp.status_code in (301, 302, 303, 307, 308):
+            location = resp.headers.get("Location", "") or ""
+            if "authserver/login" in location or "ids.shiep" in location:
+                self._mark_session_expired()
         if "会话已经被过期" in resp.text:
-            return [course_id, "会话已经被过期", False, True]
+            self._mark_session_expired()
+        if self._is_login_page(resp.text):
+            self._mark_session_expired()
 
         if resp.status_code != 200:
+            if resp.status_code == 401:
+                self._mark_session_expired()
             if str(resp.status_code).startswith("4"):
                 raise Exception("Failed to elect course.", resp.status_code)
             else:
                 return [course_id, str(resp.status_code), False, True]
 
         e = etree.HTML(resp.text)
-        msgs = e.xpath("//table/tr[1]/td/div/text()")
-        msg = msgs[0].strip() if len(msgs) > 0 else resp.text
+        msgs = e.xpath("//table/tr[1]/td/div/text()") if e is not None else []
+        msg = msgs[0].strip() if len(msgs) > 0 else resp.text.strip()
+        if not msg:
+            return [course_id, "空响应", False, True]
         simplified_msgs = [
             "请不要过快点击",
             "服务器内部错误",

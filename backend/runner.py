@@ -5,6 +5,9 @@ from typing import Callable
 
 from backend.models import CourseNode, GroupNode
 
+MIN_INTERVAL = 1.0
+MIN_THREADS_INTERVAL = 0.1
+
 
 def _default_log_callback(log: dict):
     print(f"[{log['time']}] [{log['level'].upper()}] {log['message']}")
@@ -26,6 +29,8 @@ class Runner:
         threads_interval: float,
         max_retries: int = 0,
     ):
+        interval = max(float(interval), MIN_INTERVAL)
+        threads_interval = max(float(threads_interval), MIN_THREADS_INTERVAL)
         self._stop.clear()
         self._threads.clear()
         self.statuses.clear()
@@ -159,6 +164,7 @@ class Runner:
             status="running",
         )
 
+        consecutive_retries = 0
         while not self._stop.is_set():
             if max_retries > 0 and attempt >= max_retries:
                 self._set_status(task_id, "failed")
@@ -195,6 +201,7 @@ class Runner:
                 return {"succeeded": True}
 
             if retry:
+                consecutive_retries += 1
                 self._set_status(task_id, "retry")
                 self.log(
                     "warn",
@@ -202,7 +209,14 @@ class Runner:
                     task_id=task_id,
                     status="retry",
                 )
-                time.sleep(interval)
+                delay = interval
+                if "繁忙" in msg or "内部错误" in msg:
+                    delay = min(
+                        interval * (1.5 ** min(consecutive_retries - 1, 3)),
+                        30.0,
+                    )
+                # Wait on the stop event so /stop does not block for the full interval.
+                self._stop.wait(delay)
                 continue
 
             # Non-retryable failure

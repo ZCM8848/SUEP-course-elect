@@ -49,17 +49,21 @@ def select_election(client: CourseElectClient) -> str:
 
 
 def display_courses(client: CourseElectClient, election_id: str):
-    data = client.get_courses(election_id)
+    semester_params = None
+    if check_course_availability:
+        # Visit defaultPage first to establish the profile session context.
+        semester_params = client.get_semester_info(election_id)
+    data = client.get_courses(election_id, semester_params)
 
     if check_course_availability:
-        courses_status = client.get_courses_status(
-            client.get_semester_info(election_id)
-        )
+        courses_status = client.get_courses_status(semester_params)
         for course in data:
             cid = str(course["id"])
-            course["available"] = (
-                courses_status[cid]["sc"] < courses_status[cid]["lc"]
-            )
+            info = courses_status.get(cid)
+            if info is not None and "sc" in info and "lc" in info:
+                course["available"] = info["sc"] < info["lc"]
+            else:
+                course["available"] = None
         data.sort(key=lambda x: (not x["available"], x["id"]))
     else:
         data.sort(key=lambda x: x["id"])
@@ -110,7 +114,11 @@ def main():
     if not election_id:
         return
 
-    client.head_election(election_id)
+    try:
+        client.head_election(election_id)
+    except Exception as e:
+        print(f"Failed to warm election session: {e}")
+        return
 
     if skip_course_list:
         exps = prompt_for_expressions()

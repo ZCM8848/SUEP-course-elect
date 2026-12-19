@@ -9,16 +9,16 @@ import sys
 
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from backend.client import CourseElectClient
+from backend.client import CourseElectClient, SessionExpiredError
 from backend.config import config
-from ids import IdsAuth
 from backend.models import LoginRequest, StartRequest
-from backend.runner import Runner
+from backend.runner import MIN_INTERVAL, MIN_THREADS_INTERVAL, Runner
 from backend.scheduler import Scheduler
 from backend.sync import sync_server_time
+from ids import IdsAuth
 
 # Shared application state
 client = CourseElectClient()
@@ -70,13 +70,13 @@ async def lifespan(app: FastAPI):
     loop = asyncio.get_running_loop()
     t = threading.Thread(target=_drain_logs, args=(loop,), daemon=True)
     t.start()
+    runner.log_callback = log_callback
     try:
         IdsAuth.rVerify = config.get("verify_ssl", True)
     except Exception:
         pass
     try:
-        if client.load_cookies():
-            runner.log_callback = log_callback
+        client.load_cookies()
     except Exception:
         pass
     yield
@@ -98,14 +98,24 @@ app.add_middleware(
 )
 
 
+@app.exception_handler(SessionExpiredError)
+async def session_expired_handler(request, exc: SessionExpiredError):
+    return JSONResponse(status_code=401, content={"detail": str(exc)})
+
 
 @app.post("/login")
 def login(req: LoginRequest):
     if req.remember_username:
         config.set("username", req.username)
-    ok = client.login(req.username, req.password)
+    try:
+        ok = client.login(req.username, req.password)
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"连接统一身份认证失败: {e}")
     if not ok:
-        raise HTTPException(status_code=401, detail="Login failed")
+        raise HTTPException(
+            status_code=401,
+            detail=client.ids.error or "Login failed",
+        )
     runner.log_callback = log_callback
     return {"ok": True, "username": req.username}
 
@@ -164,6 +174,8 @@ def set_demo(payload: dict):
 def elections():
     try:
         return client.get_elections()
+    except SessionExpiredError:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -171,20 +183,26 @@ def elections():
 @app.get("/courses")
 def courses(election_id: str, check_availability: bool = False):
     try:
-        data = client.get_courses(election_id)
+        semester_params = None
+        if check_availability and not client.demo:
+            # Visit defaultPage first to establish the profile session
+            # context required by data.action.
+            semester_params = client.get_semester_info(election_id)
+        data = client.get_courses(election_id, semester_params)
+    except SessionExpiredError:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
     if check_availability and not client.demo:
         try:
-            courses_status = client.get_courses_status(
-                client.get_semester_info(election_id)
-            )
+            courses_status = client.get_courses_status(semester_params)
             for course in data:
                 cid = str(course.get("id"))
-                if cid in courses_status:
-                    course["available"] = (
-                        courses_status[cid]["sc"] < courses_status[cid]["lc"]
-                    )
+                info = courses_status.get(cid)
+                if info is not None and "sc" in info and "lc" in info:
+                    course["available"] = info["sc"] < info["lc"]
+        except SessionExpiredError:
+            raise
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e))
     return data
@@ -211,8 +229,32 @@ def sync_time():
 
 @app.post("/start")
 def start(req: StartRequest):
-    if runner._threads and any(t.is_alive() for t in runner._threads):
+    if (runner._threads and any(t.is_alive() for t in runner._threads)) or scheduler.is_scheduled:
         raise HTTPException(status_code=409, detail="Task already running")
+
+    if not req.tasks:
+        raise HTTPException(status_code=400, detail="任务列表不能为空")
+    if req.interval < MIN_INTERVAL:
+        raise HTTPException(
+            status_code=400,
+            detail=f"请求间隔不能小于 {MIN_INTERVAL:g} 秒，以免触发教务系统风控",
+        )
+    if req.threads_interval < MIN_THREADS_INTERVAL:
+        raise HTTPException(
+            status_code=400,
+            detail=f"线程间隔不能小于 {MIN_THREADS_INTERVAL:g} 秒",
+        )
+    if req.max_retries < 0:
+        raise HTTPException(status_code=400, detail="最大重试次数不能为负数")
+
+    server_target = None
+    if req.target_server_time:
+        try:
+            server_target = datetime.fromisoformat(req.target_server_time)
+        except ValueError:
+            raise HTTPException(
+                status_code=400, detail="Invalid target_server_time"
+            )
 
     default_election_id = req.election_id
     # If no default election is provided, all course nodes must carry their own.
@@ -244,13 +286,7 @@ def start(req: StartRequest):
             req.max_retries,
         )
 
-    if req.target_server_time:
-        try:
-            server_target = datetime.fromisoformat(req.target_server_time)
-        except ValueError:
-            raise HTTPException(
-                status_code=400, detail="Invalid target_server_time"
-            )
+    if server_target is not None:
         offset_sec = sync_state.get("offset_ms", 0) / 1000
         local_target_wall = server_target.timestamp() - offset_sec
         target_monotonic = time.monotonic() + max(
