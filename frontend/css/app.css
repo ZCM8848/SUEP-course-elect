@@ -66,8 +66,8 @@
 /* Tree panel */
 .tree-panel {
   font-size: 13px;
-  max-height: 240px;
-  overflow-y: auto;
+  max-height: none;
+  overflow: visible;
 }
 
 .tree-list,
