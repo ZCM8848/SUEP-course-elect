@@ -352,6 +352,8 @@ class CourseElectClient:
         if resp.status_code != 200:
             if resp.status_code == 401:
                 self._mark_session_expired()
+            if resp.status_code in (408, 429):
+                return [course_id, f"HTTP {resp.status_code}", False, True]
             if str(resp.status_code).startswith("4"):
                 raise Exception("Failed to elect course.", resp.status_code)
             else:

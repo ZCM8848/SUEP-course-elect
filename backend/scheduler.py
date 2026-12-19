@@ -54,7 +54,8 @@ class Scheduler:
                         prewarmed = True
                         if not stop_event.is_set():
                             try:
-                                prewarm_callback()
+                                if prewarm_callback() is False:
+                                    return
                             except Exception:
                                 pass
                         continue
@@ -67,7 +68,8 @@ class Scheduler:
                         next_keepalive = now + keepalive_interval
                         if not stop_event.is_set():
                             try:
-                                keepalive_callback()
+                                if keepalive_callback() is False:
+                                    return
                             except Exception:
                                 pass
                         continue

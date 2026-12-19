@@ -2,6 +2,7 @@
   const API = {
     base: "",
     ws: null,
+    reconnectTimer: null,
 
     async request(method, path, body) {
       const opts = {
@@ -82,15 +83,32 @@
     },
 
     connectWebSocket(onMessage) {
+      if (this.reconnectTimer) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
       if (this.ws) {
+        const oldWs = this.ws;
+        this.ws = null;
+        oldWs.onopen = null;
+        oldWs.onmessage = null;
+        oldWs.onerror = null;
+        oldWs.onclose = null;
         try {
-          this.ws.close();
+          oldWs.close();
         } catch (e) {}
       }
       const protocol = window.location.protocol === "https:" ? "wss" : "ws";
       const ws = new WebSocket(`${protocol}://${window.location.host}/ws`);
-      ws.onopen = () => {};
+      ws.onopen = () => {
+        if (this.ws !== ws) return;
+        if (this.reconnectTimer) {
+          clearTimeout(this.reconnectTimer);
+          this.reconnectTimer = null;
+        }
+      };
       ws.onmessage = (ev) => {
+        if (this.ws !== ws) return;
         try {
           const data = JSON.parse(ev.data);
           if (onMessage) onMessage(data);
@@ -99,7 +117,13 @@
         }
       };
       ws.onclose = () => {
-        setTimeout(() => this.connectWebSocket(onMessage), 2000);
+        if (this.ws !== ws) return;
+        this.ws = null;
+        if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = setTimeout(() => {
+          this.reconnectTimer = null;
+          this.connectWebSocket(onMessage);
+        }, 2000);
       };
       ws.onerror = (err) => {
         console.error("WS error", err);

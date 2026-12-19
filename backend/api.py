@@ -26,10 +26,12 @@ runner = Runner(client)
 scheduler = Scheduler()
 sync_state: dict = {"offset_ms": 0.0}
 task_lock = threading.Lock()
+task_epoch = 0
 KEEPALIVE_INTERVAL = 300.0
 PREWARM_LEAD = 10.0
+LOG_QUEUE_MAXSIZE = 1000
 
-log_queue: queue.Queue = queue.Queue()
+log_queue: queue.Queue = queue.Queue(maxsize=LOG_QUEUE_MAXSIZE)
 
 
 class ConnectionManager:
@@ -59,19 +61,38 @@ manager = ConnectionManager()
 
 
 def log_callback(log: dict):
-    log_queue.put(log)
-
-
-def _drain_logs(loop: asyncio.AbstractEventLoop):
     while True:
-        message = log_queue.get()
-        asyncio.run_coroutine_threadsafe(manager.broadcast(message), loop)
+        try:
+            log_queue.put_nowait(log)
+            return
+        except queue.Full:
+            try:
+                log_queue.get_nowait()
+            except queue.Empty:
+                pass
+
+
+def _drain_logs(loop: asyncio.AbstractEventLoop, stop_event: threading.Event):
+    while not stop_event.is_set():
+        try:
+            message = log_queue.get(timeout=0.1)
+        except queue.Empty:
+            continue
+        if loop.is_closed():
+            break
+        try:
+            asyncio.run_coroutine_threadsafe(manager.broadcast(message), loop)
+        except RuntimeError:
+            break
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     loop = asyncio.get_running_loop()
-    t = threading.Thread(target=_drain_logs, args=(loop,), daemon=True)
+    drain_stop = threading.Event()
+    t = threading.Thread(
+        target=_drain_logs, args=(loop, drain_stop), daemon=True
+    )
     t.start()
     runner.log_callback = log_callback
     try:
@@ -82,7 +103,11 @@ async def lifespan(app: FastAPI):
         client.load_cookies()
     except Exception:
         pass
-    yield
+    try:
+        yield
+    finally:
+        drain_stop.set()
+        t.join(timeout=1.0)
 
 
 if getattr(sys, "frozen", False):
@@ -119,6 +144,7 @@ def login(req: LoginRequest):
             status_code=401,
             detail=client.ids.error or "Login failed",
         )
+    runner.clear_warmup()
     runner.log_callback = log_callback
     return {"ok": True, "username": req.username}
 
@@ -126,6 +152,7 @@ def login(req: LoginRequest):
 @app.post("/logout")
 def logout():
     client.logout()
+    runner.clear_warmup()
     return {"ok": True}
 
 
@@ -266,9 +293,13 @@ def start(req: StartRequest):
                     detail="任务中存在未指定批次的课程节点，请选择默认批次或为每门课程设置批次",
                 )
 
+    global task_epoch
     with task_lock:
         if runner.is_running() or scheduler.is_scheduled:
             raise HTTPException(status_code=409, detail="Task already running")
+
+        task_epoch += 1
+        epoch = task_epoch
 
         config.set_many(
             {
@@ -282,14 +313,17 @@ def start(req: StartRequest):
         )
 
         def do_start():
-            if not runner.start_async(
-                default_election_id or "",
-                req.tasks,
-                req.interval,
-                req.threads_interval,
-                req.max_retries,
-            ):
-                runner.log("warn", "任务已在运行，忽略重复的定时启动")
+            with task_lock:
+                if epoch != task_epoch:
+                    return
+                if not runner.start_async(
+                    default_election_id or "",
+                    req.tasks,
+                    req.interval,
+                    req.threads_interval,
+                    req.max_retries,
+                ):
+                    runner.log("warn", "任务已在运行，忽略重复的定时启动")
 
         if server_target is not None:
             offset_sec = sync_state.get("offset_ms", 0) / 1000
@@ -299,13 +333,23 @@ def start(req: StartRequest):
             )
 
             def do_prewarm():
-                runner.warm_up(default_election_id or "", req.tasks)
+                return runner.warm_up(default_election_id or "", req.tasks)
 
             def do_keepalive():
                 try:
                     client.keepalive()
+                    return True
+                except SessionExpiredError as e:
+                    runner.mark_session_expired(
+                        f"定时等待期间会话已过期，定时任务已取消: {e}"
+                    )
+                    return False
                 except Exception as e:
-                    runner.log("warn", f"定时等待期间会话保活失败: {e}")
+                    runner.log(
+                        "warn",
+                        f"定时等待期间会话保活失败，将继续等待: {e}",
+                    )
+                    return True
 
             scheduler.schedule(
                 target_monotonic,
@@ -345,7 +389,9 @@ def _task_has_election_id(task) -> bool:
 
 @app.post("/stop")
 def stop():
+    global task_epoch
     with task_lock:
+        task_epoch += 1
         scheduler.stop()
         runner.stop()
     return {"ok": True}

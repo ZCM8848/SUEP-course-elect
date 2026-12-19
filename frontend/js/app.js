@@ -524,6 +524,9 @@
 
     // WebSocket logs + status updates
     API.connectWebSocket((data) => {
+      if (data.event === "session_expired") {
+        updateLoginStatus({ logged_in: false });
+      }
       addLog(data.level || "info", data.message, data.time);
       if (data.task_id && data.status) {
         TreeController.setStatus(data.task_id, data.status);

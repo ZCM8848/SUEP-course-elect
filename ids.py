@@ -24,6 +24,7 @@ class IdsAuth:
     def __init__(self, cookies=None):
         self._local = threading.local()
         self._cookie_lock = threading.RLock()
+        self._cookie_version = 0
         self.cookies = {}
         self.ok = False
         self.error = ""
@@ -46,45 +47,70 @@ class IdsAuth:
 
     @property
     def s(self) -> requests.Session:
+        with self._cookie_lock:
+            version = self._cookie_version
+            snapshot = dict(self.cookies)
         session = getattr(self._local, "session", None)
-        if session is None:
-            session = self._new_session()
-            with self._cookie_lock:
-                snapshot = dict(self.cookies)
+        local_version = getattr(self._local, "cookie_version", None)
+        if session is None or local_version != version:
+            if session is None:
+                session = self._new_session()
             if snapshot:
                 session.cookies = requests.utils.cookiejar_from_dict(snapshot)
+            else:
+                session.cookies = requests.cookies.RequestsCookieJar()
             self._local.session = session
+            self._local.cookie_version = version
         return session
 
     def _set_shared_cookies(self, cookies: dict):
+        new_cookies = dict(cookies)
         with self._cookie_lock:
-            self.cookies = dict(cookies)
+            if new_cookies != self.cookies:
+                self.cookies = new_cookies
+                self._cookie_version += 1
 
-    def _sync_cookies_from_session(self, session: requests.Session, before: dict):
+    def _reset_shared_cookies(self):
+        with self._cookie_lock:
+            self.cookies = {}
+            self._cookie_version += 1
+
+    def _sync_cookies_from_session(
+        self,
+        session: requests.Session,
+        before: dict,
+        version_before: int,
+    ):
         after = session.cookies.get_dict()
         with self._cookie_lock:
-            for key, value in after.items():
-                if before.get(key) != value:
-                    self.cookies[key] = value
-            for key in list(before):
-                if key not in after:
-                    self.cookies.pop(key, None)
+            # A newer login/logout/cookie update happened while this request
+            # was in flight. Never let the stale session overwrite shared state.
+            if self._cookie_version != version_before:
+                return
+            changed = after != before
+            if not changed:
+                return
+            self.cookies = dict(after)
+            self._cookie_version += 1
+            self._local.cookie_version = self._cookie_version
 
     def request(self, method: str, url: str, **kwargs):
         session = self.s
+        version_before = getattr(self._local, "cookie_version", -1)
         before = session.cookies.get_dict()
         kwargs.setdefault("verify", self.rVerify)
         kwargs.setdefault("timeout", DEFAULT_TIMEOUT)
         resp = session.request(method, url, **kwargs)
-        self._sync_cookies_from_session(session, before)
+        self._sync_cookies_from_session(session, before, version_before)
         return resp
 
     def login(self, username: str, password: str, service: str):
         url = 'https://ids.shiep.edu.cn/authserver/login'
 
         # Always start from a clean session so a previous account/session
-        # cannot leak into the new login attempt.
-        self._set_shared_cookies({})
+        # cannot leak into the new login attempt. Bumping the cookie version
+        # forces every thread pool thread to resync its cached Session.
+        self._reset_shared_cookies()
         session = self.s
         session.cookies.clear()
         self.ok = False

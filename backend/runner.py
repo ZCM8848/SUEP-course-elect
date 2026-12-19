@@ -3,7 +3,10 @@ import time
 from datetime import datetime
 from typing import Callable
 
+import requests
+
 from backend.models import CourseNode, GroupNode
+from ids import SessionExpiredError
 
 MIN_INTERVAL = 1.0
 MIN_THREADS_INTERVAL = 0.1
@@ -56,7 +59,24 @@ class Runner:
         with self._status_lock:
             return dict(self.statuses)
 
-    def warm_up(self, election_id: str, tasks: list, force: bool = False):
+    def clear_warmup(self):
+        with self._lock:
+            self._warmed_at.clear()
+
+    def mark_session_expired(self, message: str, task_id: str | None = None):
+        try:
+            self.client.ids.ok = False
+        except Exception:
+            pass
+        self.log(
+            "error",
+            message,
+            task_id=task_id,
+            status="failed" if task_id else None,
+            event="session_expired",
+        )
+
+    def warm_up(self, election_id: str, tasks: list, force: bool = False) -> bool:
         election_ids = self.collect_election_ids(tasks, election_id)
         for eid in election_ids:
             with self._lock:
@@ -71,8 +91,12 @@ class Runner:
                 self.client.head_election(eid)
                 with self._lock:
                     self._warmed_at[eid] = time.monotonic()
+            except SessionExpiredError as e:
+                self.mark_session_expired(f"预热批次 {eid} 失败: {e}")
+                return False
             except Exception as e:
                 self.log("warn", f"预热批次 {eid} 失败: {e}")
+        return True
 
     def start_async(
         self,
@@ -146,7 +170,9 @@ class Runner:
         try:
             if stop_event.is_set():
                 return
-            self.warm_up(default_election_id or "", tasks)
+            if not self.warm_up(default_election_id or "", tasks):
+                stop_event.set()
+                return
             if stop_event.is_set():
                 return
             for task in tasks:
@@ -343,7 +369,6 @@ class Runner:
             status="running",
         )
 
-        consecutive_retries = 0
         while not stop_event.is_set():
             if max_retries > 0 and attempt >= max_retries:
                 self._set_status(task_id, "failed")
@@ -359,6 +384,24 @@ class Runner:
                 _, msg, succeeded, retry = self.client.elect_course(
                     course_id, election_id
                 )
+            except SessionExpiredError as e:
+                self._set_status(task_id, "failed")
+                stop_event.set()
+                self.mark_session_expired(
+                    f"{name} 请求异常: {e}",
+                    task_id=task_id,
+                )
+                return {"succeeded": False}
+            except requests.RequestException as e:
+                self._set_status(task_id, "retry")
+                self.log(
+                    "warn",
+                    f"{name}: 网络异常 {type(e).__name__}，继续重试 (尝试 {attempt})",
+                    task_id=task_id,
+                    status="retry",
+                )
+                stop_event.wait(interval)
+                continue
             except Exception as e:
                 self._set_status(task_id, "failed")
                 self.log(
@@ -380,7 +423,6 @@ class Runner:
                 return {"succeeded": True}
 
             if retry:
-                consecutive_retries += 1
                 self._set_status(task_id, "retry")
                 self.log(
                     "warn",
@@ -388,14 +430,8 @@ class Runner:
                     task_id=task_id,
                     status="retry",
                 )
-                delay = interval
-                if "繁忙" in msg or "内部错误" in msg:
-                    delay = min(
-                        interval * (1.5 ** min(consecutive_retries - 1, 3)),
-                        30.0,
-                    )
                 # Wait on the stop event so /stop does not block for the full interval.
-                stop_event.wait(delay)
+                stop_event.wait(interval)
                 continue
 
             # Non-retryable failure
@@ -420,6 +456,7 @@ class Runner:
         message: str,
         task_id: str | None = None,
         status: str | None = None,
+        event: str | None = None,
     ):
         entry = {
             "time": datetime.now().isoformat(timespec="milliseconds"),
@@ -430,6 +467,8 @@ class Runner:
             entry["task_id"] = task_id
         if status:
             entry["status"] = status
+        if event:
+            entry["event"] = event
         try:
             self.log_callback(entry)
         except Exception:
