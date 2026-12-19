@@ -1,13 +1,14 @@
 import json
-import os
 import random
 from pathlib import Path
 from time import sleep
+from urllib.parse import parse_qs, urlparse
 
 import _jsonnet
 import pandas as pd
 from lxml import etree
 
+from backend.storage import atomic_write_text, get_data_dir
 from ids import IdsAuth, SessionExpiredError
 
 HEADERS = {
@@ -31,32 +32,57 @@ class CourseElectClient:
         self.headers = HEADERS.copy()
         self.demo = False
 
-    def load_cookies(self) -> bool:
-        """Try to restore session from cookies.txt or cookies.json."""
-        cookies = None
-        if os.path.exists("cookies.txt"):
+    @staticmethod
+    def _cookie_paths() -> tuple[Path, Path]:
+        base = get_data_dir()
+        return base / "cookies.txt", base / "cookies.json"
+
+    @staticmethod
+    def _legacy_cookie_paths() -> tuple[Path, Path]:
+        return Path.cwd() / "cookies.txt", Path.cwd() / "cookies.json"
+
+    def _read_cookie_candidates(self) -> list[Path]:
+        data_txt, data_json = self._cookie_paths()
+        legacy_txt, legacy_json = self._legacy_cookie_paths()
+        candidates = [data_txt, legacy_txt, data_json, legacy_json]
+        unique: list[Path] = []
+        seen = set()
+        for path in candidates:
             try:
-                with open("cookies.txt", "r", encoding="utf-8") as f:
-                    raw = f.read()
-                parsed = {}
-                for part in raw.split(";"):
-                    if "=" in part:
-                        key, value = part.split("=", 1)
-                        key = key.strip()
-                        if key:
-                            parsed[key] = value.strip()
-                if parsed:
-                    cookies = parsed
+                key = str(path.resolve())
             except OSError:
-                cookies = None
-        if cookies is None and os.path.exists("cookies.json"):
+                key = str(path)
+            if key not in seen:
+                seen.add(key)
+                unique.append(path)
+        return unique
+
+    def load_cookies(self) -> bool:
+        """Try to restore session from the user data directory."""
+        cookies = None
+        for path in self._read_cookie_candidates():
+            if not path.exists():
+                continue
             try:
-                with open("cookies.json", "r", encoding="utf-8") as f:
-                    loaded = json.load(f)
-                if isinstance(loaded, dict) and loaded:
-                    cookies = loaded
+                if path.suffix == ".txt":
+                    raw = path.read_text(encoding="utf-8")
+                    parsed = {}
+                    for part in raw.split(";"):
+                        if "=" in part:
+                            key, value = part.split("=", 1)
+                            key = key.strip()
+                            if key:
+                                parsed[key] = value.strip()
+                    if parsed:
+                        cookies = parsed
+                        break
+                else:
+                    loaded = json.loads(path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict) and loaded:
+                        cookies = loaded
+                        break
             except (OSError, ValueError):
-                cookies = None
+                continue
 
         if cookies:
             self.ids = IdsAuth(cookies)
@@ -64,10 +90,12 @@ class CourseElectClient:
 
     def save_cookies(self):
         cookies = self.ids.cookies
-        with open("cookies.txt", "w", encoding="utf-8") as f:
-            f.write(";".join([f"{k}={v}" for k, v in cookies.items()]))
-        with open("cookies.json", "w", encoding="utf-8") as f:
-            json.dump(cookies, f)
+        cookies_txt, cookies_json = self._cookie_paths()
+        atomic_write_text(
+            cookies_txt,
+            ";".join([f"{k}={v}" for k, v in cookies.items()]),
+        )
+        atomic_write_text(cookies_json, json.dumps(cookies))
 
     def login(self, username: str, password: str) -> bool:
         self.ids.login(username, password, SERVICE)
@@ -77,8 +105,9 @@ class CourseElectClient:
 
     def logout(self):
         self.ids = IdsAuth()
-        for p in ("cookies.txt", "cookies.json"):
-            path = Path(p)
+        data_txt, data_json = self._cookie_paths()
+        legacy_txt, legacy_json = self._legacy_cookie_paths()
+        for path in (data_txt, data_json, legacy_txt, legacy_json):
             if path.exists():
                 path.unlink()
 
@@ -138,10 +167,15 @@ class CourseElectClient:
             if e is not None
             else []
         )
-        election_ids = [
-            i.split("?")[-1].replace("electionProfile.id=", "")
-            for i in election_urls
-        ]
+        election_ids = []
+        for href in election_urls:
+            query = parse_qs(urlparse(href).query)
+            values = query.get("electionProfile.id")
+            if not values or not values[0]:
+                raise Exception(
+                    f"Failed to parse election id from href: {href}"
+                )
+            election_ids.append(values[0])
         if len(election_names) != len(election_ids):
             raise Exception(
                 "Election names and ids do not match: "
@@ -267,6 +301,18 @@ class CourseElectClient:
         )
         if resp.status_code != 200:
             raise Exception("Failed to warm election session.")
+
+    def keepalive(self):
+        """Lightweight request to keep the EAMS session alive while waiting."""
+        if self.demo:
+            return
+        resp = self._eams_request(
+            "HEAD",
+            "/eams/stdElectCourse!innerIndex.action",
+            params={"projectId": "1"},
+        )
+        if resp.status_code != 200:
+            raise Exception("Failed to keep session alive.")
 
     def elect_course(self, course_id: str, e_id: str) -> list:
         """Elect a course.

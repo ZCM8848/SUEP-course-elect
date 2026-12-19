@@ -1,7 +1,10 @@
+import threading
+
 import requests
 from lxml import etree
 
 DEFAULT_TIMEOUT = (10, 30)
+POOL_MAXSIZE = 32
 
 
 class SessionExpiredError(Exception):
@@ -19,27 +22,71 @@ class IdsAuth:
     }
 
     def __init__(self, cookies=None):
-        self.s = requests.Session()
+        self._local = threading.local()
+        self._cookie_lock = threading.RLock()
         self.cookies = {}
         self.ok = False
         self.error = ""
         if cookies:
+            self._set_shared_cookies(cookies)
             self.s.cookies = requests.utils.cookiejar_from_dict(cookies)
-            self.cookies = self.s.cookies.get_dict()
+            self._set_shared_cookies(self.s.cookies.get_dict())
             self.check()
 
+    def _new_session(self) -> requests.Session:
+        session = requests.Session()
+        adapter = requests.adapters.HTTPAdapter(
+            pool_connections=2,
+            pool_maxsize=POOL_MAXSIZE,
+            pool_block=False,
+        )
+        session.mount("http://", adapter)
+        session.mount("https://", adapter)
+        return session
+
+    @property
+    def s(self) -> requests.Session:
+        session = getattr(self._local, "session", None)
+        if session is None:
+            session = self._new_session()
+            with self._cookie_lock:
+                snapshot = dict(self.cookies)
+            if snapshot:
+                session.cookies = requests.utils.cookiejar_from_dict(snapshot)
+            self._local.session = session
+        return session
+
+    def _set_shared_cookies(self, cookies: dict):
+        with self._cookie_lock:
+            self.cookies = dict(cookies)
+
+    def _sync_cookies_from_session(self, session: requests.Session, before: dict):
+        after = session.cookies.get_dict()
+        with self._cookie_lock:
+            for key, value in after.items():
+                if before.get(key) != value:
+                    self.cookies[key] = value
+            for key in list(before):
+                if key not in after:
+                    self.cookies.pop(key, None)
+
     def request(self, method: str, url: str, **kwargs):
+        session = self.s
+        before = session.cookies.get_dict()
         kwargs.setdefault("verify", self.rVerify)
         kwargs.setdefault("timeout", DEFAULT_TIMEOUT)
-        return self.s.request(method, url, **kwargs)
+        resp = session.request(method, url, **kwargs)
+        self._sync_cookies_from_session(session, before)
+        return resp
 
     def login(self, username: str, password: str, service: str):
         url = 'https://ids.shiep.edu.cn/authserver/login'
 
         # Always start from a clean session so a previous account/session
         # cannot leak into the new login attempt.
-        self.s.cookies.clear()
-        self.cookies = {}
+        self._set_shared_cookies({})
+        session = self.s
+        session.cookies.clear()
         self.ok = False
         self.error = ""
 
@@ -78,9 +125,8 @@ class IdsAuth:
             data=form,
             headers=self.headers,
         )
-        self.cookies = self.s.cookies.get_dict()
         self.check()
-        self.cookies = self.s.cookies.get_dict()
+        self._set_shared_cookies(self.s.cookies.get_dict())
         if not self.ok:
             self.error = self._extract_login_error(resp.text)
 
@@ -123,7 +169,14 @@ class IdsAuth:
             self.ok = False
             return
         location = resp.headers.get("Location", "") or ""
-        self.ok = (resp.status_code == 200 and "authserver/login" not in location)
+        text = resp.text or ""
+        self.ok = (
+            resp.status_code == 200
+            and "authserver/login" not in location
+            and "casLoginForm" not in text
+            and "authserver/login" not in text
+            and "会话已经被过期" not in text
+        )
         if self.ok:
             self.error = ""
 

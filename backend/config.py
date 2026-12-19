@@ -1,34 +1,73 @@
+import copy
 import json
+import threading
 from pathlib import Path
 
-CONFIG_PATH = Path("config.json")
+from backend.storage import atomic_write_text, get_data_dir
 
 
 class Config:
     def __init__(self):
+        self._lock = threading.RLock()
         self._data = {}
-        if CONFIG_PATH.exists():
+        self._load()
+
+    @property
+    def path(self) -> Path:
+        return get_data_dir() / "config.json"
+
+    def _load(self):
+        path = self.path
+        data = None
+        if path.exists():
             try:
-                self._data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = loaded
             except Exception:
-                self._data = {}
+                data = None
+
+        # One-time compatibility fallback for configs created next to the
+        # program by older versions.
+        if data is None:
+            legacy = Path.cwd() / "config.json"
+            try:
+                same_file = legacy.exists() and legacy.resolve() == path.resolve()
+                if legacy.exists() and not same_file:
+                    loaded = json.loads(legacy.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        self._data = loaded
+                        self.save()
+                        return
+            except Exception:
+                pass
+
+        self._data = data if isinstance(data, dict) else {}
 
     def get(self, key, default=None):
-        return self._data.get(key, default)
+        with self._lock:
+            if key not in self._data:
+                return default
+            return copy.deepcopy(self._data[key])
 
     def set(self, key, value):
-        self._data[key] = value
-        self.save()
+        with self._lock:
+            self._data[key] = copy.deepcopy(value)
+            self.save()
 
     def set_many(self, data: dict):
-        self._data.update(data)
-        self.save()
+        with self._lock:
+            self._data.update(copy.deepcopy(data))
+            self.save()
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return copy.deepcopy(self._data)
 
     def save(self):
-        CONFIG_PATH.write_text(
-            json.dumps(self._data, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        with self._lock:
+            text = json.dumps(self._data, ensure_ascii=False, indent=2)
+            atomic_write_text(self.path, text)
 
 
 config = Config()

@@ -7,6 +7,7 @@
   let configLoaded = false;
   let saveTimer = null;
   let preferredElectionId = null;
+  const MAX_LOG_LINES = 800;
 
   // DOM helpers
   const $ = (sel) => document.querySelector(sel);
@@ -29,6 +30,9 @@
     spanMsg.textContent = message;
     line.append(spanTime, spanMsg);
     terminal.appendChild(line);
+    while (terminal.children.length > MAX_LOG_LINES) {
+      terminal.removeChild(terminal.firstElementChild);
+    }
     terminal.scrollTop = terminal.scrollHeight;
   }
 
@@ -272,19 +276,34 @@
       if (state.selectedCourse && state.selectedCourse.id === c.id) {
         tr.classList.add("selected");
       }
-      const status =
-        c.available === true
-          ? '<span class="text-green">有容量</span>'
-          : c.available === false
-          ? '<span class="text-red">已满</span>'
-          : '<span class="text-muted">-</span>';
-      tr.innerHTML = `
-        <td>${c.id}</td>
-        <td>${c.no || "-"}</td>
-        <td>${c.name || "-"}</td>
-        <td>${c.teachers || "-"}</td>
-        <td>${status}</td>
-      `;
+      const makeCell = (value) => {
+        const td = document.createElement("td");
+        td.textContent =
+          value === undefined || value === null || value === ""
+            ? "-"
+            : String(value);
+        return td;
+      };
+      const statusTd = document.createElement("td");
+      const statusSpan = document.createElement("span");
+      if (c.available === true) {
+        statusSpan.className = "text-green";
+        statusSpan.textContent = "有容量";
+      } else if (c.available === false) {
+        statusSpan.className = "text-red";
+        statusSpan.textContent = "已满";
+      } else {
+        statusSpan.className = "text-muted";
+        statusSpan.textContent = "-";
+      }
+      statusTd.appendChild(statusSpan);
+      tr.append(
+        makeCell(c.id),
+        makeCell(c.no),
+        makeCell(c.name),
+        makeCell(c.teachers),
+        statusTd
+      );
       tr.onclick = () => {
         state.selectedCourse = c;
         renderCourses();
@@ -353,7 +372,7 @@
     let targetStr = null;
     const target = Countdown.getInputTarget();
     if (target) {
-      if (target.getTime() <= Date.now()) {
+      if (target.getTime() - Countdown.offsetMs <= Date.now()) {
         addLog("error", "目标时间已过，请重新设置目标时间");
         return;
       }

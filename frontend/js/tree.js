@@ -63,16 +63,8 @@
     },
 
     isDescendant(ancestorId, taskId, tasks = this.tasks) {
-      for (const task of tasks) {
-        if (task.task_id === taskId) {
-          return this._contains(task, ancestorId);
-        }
-        if (task.type === "group" && task.children) {
-          const found = this.isDescendant(ancestorId, taskId, task.children);
-          if (found) return true;
-        }
-      }
-      return false;
+      const entry = this.findEntry(tasks, ancestorId);
+      return !!entry && this._contains(entry.task, taskId);
     },
 
     // ---------- mutations ----------
@@ -110,6 +102,7 @@
       const targetEntry = this.findEntry(tasks, targetId);
       const draggedNode = this.findEntry(tasks, draggedId)?.task;
       if (!targetEntry || !draggedNode) return false;
+      if (this.isDescendant(draggedId, targetId, tasks)) return false;
       const target = targetEntry.task;
 
       if (relation === "child") {

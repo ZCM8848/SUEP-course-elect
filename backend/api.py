@@ -25,6 +25,9 @@ client = CourseElectClient()
 runner = Runner(client)
 scheduler = Scheduler()
 sync_state: dict = {"offset_ms": 0.0}
+task_lock = threading.Lock()
+KEEPALIVE_INTERVAL = 300.0
+PREWARM_LEAD = 10.0
 
 log_queue: queue.Queue = queue.Queue()
 
@@ -43,7 +46,7 @@ class ConnectionManager:
 
     async def broadcast(self, message: dict):
         dead: list[WebSocket] = []
-        for conn in self.active_connections:
+        for conn in list(self.active_connections):
             try:
                 await conn.send_json(message)
             except Exception:
@@ -136,7 +139,7 @@ def me():
 
 @app.get("/config")
 def get_config():
-    return config._data
+    return config.snapshot()
 
 
 @app.post("/config")
@@ -229,9 +232,6 @@ def sync_time():
 
 @app.post("/start")
 def start(req: StartRequest):
-    if (runner._threads and any(t.is_alive() for t in runner._threads)) or scheduler.is_scheduled:
-        raise HTTPException(status_code=409, detail="Task already running")
-
     if not req.tasks:
         raise HTTPException(status_code=400, detail="任务列表不能为空")
     if req.interval < MIN_INTERVAL:
@@ -266,43 +266,72 @@ def start(req: StartRequest):
                     detail="任务中存在未指定批次的课程节点，请选择默认批次或为每门课程设置批次",
                 )
 
-    config.set_many(
-        {
-            "election_id": req.election_id,
-            "tasks": [t.model_dump() for t in req.tasks],
-            "interval": req.interval,
-            "threads_interval": req.threads_interval,
-            "max_retries": req.max_retries,
-            "target_server_time": req.target_server_time,
-        }
-    )
+    with task_lock:
+        if runner.is_running() or scheduler.is_scheduled:
+            raise HTTPException(status_code=409, detail="Task already running")
 
-    def do_start():
-        runner.run(
+        config.set_many(
+            {
+                "election_id": req.election_id,
+                "tasks": [t.model_dump() for t in req.tasks],
+                "interval": req.interval,
+                "threads_interval": req.threads_interval,
+                "max_retries": req.max_retries,
+                "target_server_time": req.target_server_time,
+            }
+        )
+
+        def do_start():
+            if not runner.start_async(
+                default_election_id or "",
+                req.tasks,
+                req.interval,
+                req.threads_interval,
+                req.max_retries,
+            ):
+                runner.log("warn", "任务已在运行，忽略重复的定时启动")
+
+        if server_target is not None:
+            offset_sec = sync_state.get("offset_ms", 0) / 1000
+            local_target_wall = server_target.timestamp() - offset_sec
+            target_monotonic = time.monotonic() + max(
+                0, local_target_wall - time.time()
+            )
+
+            def do_prewarm():
+                runner.warm_up(default_election_id or "", req.tasks)
+
+            def do_keepalive():
+                try:
+                    client.keepalive()
+                except Exception as e:
+                    runner.log("warn", f"定时等待期间会话保活失败: {e}")
+
+            scheduler.schedule(
+                target_monotonic,
+                do_start,
+                prewarm_callback=do_prewarm,
+                prewarm_lead=PREWARM_LEAD,
+                keepalive_callback=do_keepalive,
+                keepalive_interval=KEEPALIVE_INTERVAL,
+            )
+            return {
+                "ok": True,
+                "scheduled": True,
+                "local_trigger": datetime.fromtimestamp(
+                    local_target_wall, tz=timezone.utc
+                ).isoformat(),
+            }
+
+        if not runner.start_async(
             default_election_id or "",
             req.tasks,
             req.interval,
             req.threads_interval,
             req.max_retries,
-        )
-
-    if server_target is not None:
-        offset_sec = sync_state.get("offset_ms", 0) / 1000
-        local_target_wall = server_target.timestamp() - offset_sec
-        target_monotonic = time.monotonic() + max(
-            0, local_target_wall - time.time()
-        )
-        scheduler.schedule(target_monotonic, do_start)
-        return {
-            "ok": True,
-            "scheduled": True,
-            "local_trigger": datetime.fromtimestamp(
-                local_target_wall, tz=timezone.utc
-            ).isoformat(),
-        }
-
-    do_start()
-    return {"ok": True, "scheduled": False}
+        ):
+            raise HTTPException(status_code=409, detail="Task already running")
+        return {"ok": True, "scheduled": False}
 
 
 def _task_has_election_id(task) -> bool:
@@ -316,18 +345,18 @@ def _task_has_election_id(task) -> bool:
 
 @app.post("/stop")
 def stop():
-    scheduler.stop()
-    runner.stop()
+    with task_lock:
+        scheduler.stop()
+        runner.stop()
     return {"ok": True}
 
 
 @app.get("/status")
 def status():
-    running = bool(runner._threads) and any(t.is_alive() for t in runner._threads)
     return {
-        "running": running,
+        "running": runner.is_running(),
         "scheduled": scheduler.is_scheduled,
-        "statuses": runner.statuses,
+        "statuses": runner.get_statuses(),
     }
 
 
