@@ -170,3 +170,7 @@ cython_debug/
 nuitka-crash-report.xml
 config.json
 config.json
+
+# EAMS collector outputs (raw files may contain PII/cookies)
+tools/eams_collector/output_raw/
+tools/eams_collector/handoff_bundle/

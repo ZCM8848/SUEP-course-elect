@@ -16,6 +16,7 @@ from backend.client import CourseElectClient, SessionExpiredError
 from backend.config import config
 from backend.models import LoginRequest, StartRequest
 from backend.runner import MIN_INTERVAL, MIN_THREADS_INTERVAL, Runner
+from backend.schedule import normalize_course_schedules
 from backend.scheduler import Scheduler
 from backend.sync import sync_server_time
 from ids import IdsAuth
@@ -27,6 +28,7 @@ scheduler = Scheduler()
 sync_state: dict = {"offset_ms": 0.0}
 task_lock = threading.Lock()
 task_epoch = 0
+scheduled_info: dict | None = None
 KEEPALIVE_INTERVAL = 300.0
 PREWARM_LEAD = 10.0
 LOG_QUEUE_MAXSIZE = 1000
@@ -195,7 +197,15 @@ def get_demo():
 
 @app.post("/demo")
 def set_demo(payload: dict):
-    enabled = payload.get("enabled", False)
+    global task_epoch, scheduled_info
+    enabled = bool(payload.get("enabled", False))
+    was_demo = client.demo
+    if was_demo and not enabled:
+        with task_lock:
+            task_epoch += 1
+            scheduled_info = None
+            scheduler.stop()
+            runner.stop()
     client.demo = enabled
     return {"enabled": client.demo}
 
@@ -230,11 +240,31 @@ def courses(election_id: str, check_availability: bool = False):
                 cid = str(course.get("id"))
                 info = courses_status.get(cid)
                 if info is not None and "sc" in info and "lc" in info:
+                    course["sc"] = info["sc"]
+                    course["lc"] = info["lc"]
                     course["available"] = info["sc"] < info["lc"]
         except SessionExpiredError:
             raise
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e))
+    elected_ids = client.get_elected_ids(election_id)
+    for course in data:
+        course["elected"] = str(course.get("id")) in elected_ids
+        normalize_course_schedules(course)
+    return data
+
+
+@app.get("/elected-courses")
+def elected_courses(election_id: str):
+    try:
+        data = client.get_elected_courses(election_id)
+    except SessionExpiredError:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    for course in data:
+        course["elected"] = True
+        normalize_course_schedules(course)
     return data
 
 
@@ -247,6 +277,9 @@ def sync_time():
             "local_time": datetime.now(timezone.utc).isoformat(),
             "offset_ms": 0.0,
             "rtt_ms": 0.0,
+            "precision_ms": 0.0,
+            "probes": 1,
+            "boundary_detected": True,
         }
     else:
         try:
@@ -277,7 +310,10 @@ def start(req: StartRequest):
     server_target = None
     if req.target_server_time:
         try:
-            server_target = datetime.fromisoformat(req.target_server_time)
+            iso_str = req.target_server_time.strip()
+            if iso_str.endswith("Z"):
+                iso_str = iso_str[:-1] + "+00:00"
+            server_target = datetime.fromisoformat(iso_str)
         except ValueError:
             raise HTTPException(
                 status_code=400, detail="Invalid target_server_time"
@@ -293,7 +329,7 @@ def start(req: StartRequest):
                     detail="任务中存在未指定批次的课程节点，请选择默认批次或为每门课程设置批次",
                 )
 
-    global task_epoch
+    global task_epoch, scheduled_info
     with task_lock:
         if runner.is_running() or scheduler.is_scheduled:
             raise HTTPException(status_code=409, detail="Task already running")
@@ -313,9 +349,11 @@ def start(req: StartRequest):
         )
 
         def do_start():
+            global scheduled_info
             with task_lock:
                 if epoch != task_epoch:
                     return
+                scheduled_info = None
                 if not runner.start_async(
                     default_election_id or "",
                     req.tasks,
@@ -331,6 +369,14 @@ def start(req: StartRequest):
             target_monotonic = time.monotonic() + max(
                 0, local_target_wall - time.time()
             )
+            local_trigger_iso = datetime.fromtimestamp(
+                local_target_wall, tz=timezone.utc
+            ).isoformat()
+            scheduled_info = {
+                "target_server_time": req.target_server_time,
+                "local_trigger": local_trigger_iso,
+                "offset_ms": sync_state.get("offset_ms", 0.0),
+            }
 
             def do_prewarm():
                 return runner.warm_up(default_election_id or "", req.tasks)
@@ -362,11 +408,10 @@ def start(req: StartRequest):
             return {
                 "ok": True,
                 "scheduled": True,
-                "local_trigger": datetime.fromtimestamp(
-                    local_target_wall, tz=timezone.utc
-                ).isoformat(),
+                "local_trigger": local_trigger_iso,
             }
 
+        scheduled_info = None
         if not runner.start_async(
             default_election_id or "",
             req.tasks,
@@ -389,9 +434,10 @@ def _task_has_election_id(task) -> bool:
 
 @app.post("/stop")
 def stop():
-    global task_epoch
+    global task_epoch, scheduled_info
     with task_lock:
         task_epoch += 1
+        scheduled_info = None
         scheduler.stop()
         runner.stop()
     return {"ok": True}
@@ -399,10 +445,21 @@ def stop():
 
 @app.get("/status")
 def status():
+    global scheduled_info
+    is_sched = scheduler.is_scheduled
+    with task_lock:
+        if is_sched and scheduled_info is not None:
+            sched_meta = dict(scheduled_info)
+        else:
+            if not is_sched:
+                scheduled_info = None
+            sched_meta = None
     return {
         "running": runner.is_running(),
-        "scheduled": scheduler.is_scheduled,
+        "scheduled": is_sched,
         "statuses": runner.get_statuses(),
+        "scheduled_info": sched_meta,
+        "offset_ms": sync_state.get("offset_ms", 0.0),
     }
 
 

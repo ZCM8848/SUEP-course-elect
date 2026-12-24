@@ -1,3 +1,4 @@
+import copy
 import json
 import random
 from pathlib import Path
@@ -8,6 +9,7 @@ import _jsonnet
 import pandas as pd
 from lxml import etree
 
+from backend.schedule import parse_default_page_elected
 from backend.storage import atomic_write_text, get_data_dir
 from ids import IdsAuth, SessionExpiredError
 
@@ -31,6 +33,7 @@ class CourseElectClient:
         self.ids = ids_auth or IdsAuth()
         self.headers = HEADERS.copy()
         self.demo = False
+        self._election_context: dict[str, dict] = {}
 
     @staticmethod
     def _cookie_paths() -> tuple[Path, Path]:
@@ -183,24 +186,252 @@ class CourseElectClient:
             )
         return dict(zip(election_names, election_ids))
 
+    _DEMO_ELECTED_COURSES = [
+        {
+            "id": 9001,
+            "no": "EN201.01",
+            "name": "大学英语(3)",
+            "teachers": "林老师",
+            "credits": 3.0,
+            "courseTypeName": "通识必修课程",
+            "campusName": "临港校区",
+            "scheduled": True,
+            "elected": True,
+            "schedules": [
+                {"weekday": 1, "start_unit": 3, "end_unit": 4, "weeks": list(range(1, 17)), "week_text": "1-16周", "room": "二教108"},
+            ],
+        },
+        {
+            "id": 9002,
+            "no": "TH101.02",
+            "name": "思想道德与法治",
+            "teachers": "周教授",
+            "credits": 3.0,
+            "courseTypeName": "通识必修课程",
+            "campusName": "临港校区",
+            "scheduled": True,
+            "elected": True,
+            "schedules": [
+                {"weekday": 4, "start_unit": 3, "end_unit": 4, "weeks": list(range(1, 17)), "week_text": "1-16周", "room": "一教201"},
+            ],
+        },
+    ]
+
     _DEMO_COURSES = {
         "demo-major-required": [
-            {"id": 1001, "no": "MA101", "name": "高等数学 A", "teachers": "张教授", "available": True},
-            {"id": 1002, "no": "MA102", "name": "线性代数", "teachers": "李教授", "available": True},
-            {"id": 1003, "no": "PH101", "name": "大学物理", "teachers": "王教授", "available": False},
-            {"id": 1004, "no": "CS101", "name": "程序设计基础", "teachers": "赵老师", "available": True},
+            {
+                "id": 1001,
+                "no": "MA101",
+                "name": "高等数学 A",
+                "teachers": "张教授",
+                "credits": 5.0,
+                "courseTypeName": "专业必修课程",
+                "campusName": "临港校区",
+                "scheduled": True,
+                "available": True,
+                "sc": 52,
+                "lc": 60,
+                "schedules": [
+                    {"weekday": 1, "start_unit": 1, "end_unit": 2, "weeks": list(range(1, 17)), "week_text": "1-16周", "room": "二教201"},
+                    {"weekday": 3, "start_unit": 1, "end_unit": 2, "weeks": list(range(1, 17)), "week_text": "1-16周", "room": "二教201"},
+                ],
+            },
+            {
+                "id": 1002,
+                "no": "MA102",
+                "name": "线性代数",
+                "teachers": "李教授",
+                "credits": 3.0,
+                "courseTypeName": "专业必修课程",
+                "campusName": "临港校区",
+                "scheduled": True,
+                "available": True,
+                "sc": 48,
+                "lc": 55,
+                "schedules": [
+                    {"weekday": 2, "start_unit": 3, "end_unit": 5, "weeks": list(range(1, 17)), "week_text": "1-16周", "room": "一教105"},
+                    {"weekday": 4, "start_unit": 3, "end_unit": 4, "weeks": list(range(1, 17)), "week_text": "1-16周", "room": "一教105"},
+                ],
+            },
+            {
+                "id": 1003,
+                "no": "PH101",
+                "name": "大学物理",
+                "teachers": "王教授",
+                "credits": 4.0,
+                "courseTypeName": "专业必修课程",
+                "campusName": "临港校区",
+                "scheduled": True,
+                "available": False,
+                "sc": 60,
+                "lc": 60,
+                "schedules": [
+                    {"weekday": 1, "start_unit": 1, "end_unit": 2, "weeks": list(range(1, 17)), "week_text": "1-16周", "room": "一教301"},
+                ],
+            },
+            {
+                "id": 1004,
+                "no": "CS101",
+                "name": "程序设计基础",
+                "teachers": "赵老师",
+                "credits": 3.0,
+                "courseTypeName": "专业选修课",
+                "campusName": "临港校区",
+                "scheduled": True,
+                "available": True,
+                "sc": 35,
+                "lc": 50,
+                "schedules": [
+                    {"weekday": 3, "start_unit": 6, "end_unit": 7, "weeks": list(range(1, 17)), "week_text": "1-16周", "room": "实验楼302"},
+                    {"weekday": 5, "start_unit": 3, "end_unit": 4, "weeks": list(range(1, 17)), "week_text": "1-16周", "room": "实验楼302"},
+                ],
+            },
+            {
+                "id": 1005,
+                "no": "3800007.21",
+                "name": "大学生就业与创业实务",
+                "teachers": "任老师",
+                "credits": 0.5,
+                "courseTypeName": "通识必修课程",
+                "campusName": "临港校区",
+                "scheduled": False,
+                "available": True,
+                "sc": 40,
+                "lc": 132,
+                "schedules": [],
+            },
         ],
         "demo-general-elective": [
-            {"id": 2001, "no": "PE101", "name": "篮球", "teachers": "张教练", "available": True},
-            {"id": 2002, "no": "PE102", "name": "羽毛球", "teachers": "李教练", "available": True},
-            {"id": 2003, "no": "AR101", "name": "电影赏析", "teachers": "王老师", "available": False},
-            {"id": 2004, "no": "MU101", "name": "音乐鉴赏", "teachers": "刘老师", "available": True},
+            {
+                "id": 2001,
+                "no": "PE101",
+                "name": "篮球",
+                "teachers": "张教练",
+                "credits": 1.0,
+                "courseTypeName": "通识选修课",
+                "campusName": "临港校区",
+                "scheduled": True,
+                "available": True,
+                "sc": 22,
+                "lc": 30,
+                "schedules": [
+                    {"weekday": 2, "start_unit": 6, "end_unit": 7, "weeks": list(range(1, 17)), "week_text": "1-16周", "room": "体育馆A"},
+                ],
+            },
+            {
+                "id": 2002,
+                "no": "PE102",
+                "name": "羽毛球",
+                "teachers": "李教练",
+                "credits": 1.0,
+                "courseTypeName": "通识选修课",
+                "campusName": "临港校区",
+                "scheduled": True,
+                "available": True,
+                "sc": 28,
+                "lc": 30,
+                "schedules": [
+                    {"weekday": 2, "start_unit": 6, "end_unit": 7, "weeks": list(range(1, 17)), "week_text": "1-16周", "room": "体育馆B"},
+                ],
+            },
+            {
+                "id": 2003,
+                "no": "AR101",
+                "name": "电影赏析",
+                "teachers": "王老师",
+                "credits": 2.0,
+                "courseTypeName": "通识选修课",
+                "campusName": "临港校区",
+                "scheduled": True,
+                "available": False,
+                "sc": 80,
+                "lc": 80,
+                "schedules": [
+                    {"weekday": 4, "start_unit": 10, "end_unit": 11, "weeks": list(range(1, 9)), "week_text": "1-8周", "room": "礼堂"},
+                ],
+            },
+            {
+                "id": 2004,
+                "no": "MU101",
+                "name": "音乐鉴赏",
+                "teachers": "刘老师",
+                "credits": 2.0,
+                "courseTypeName": "通识选修课",
+                "campusName": "临港校区",
+                "scheduled": True,
+                "available": True,
+                "sc": 41,
+                "lc": 60,
+                "schedules": [
+                    {"weekday": 4, "start_unit": 10, "end_unit": 11, "weeks": list(range(9, 17)), "week_text": "9-16周", "room": "艺术楼102"},
+                ],
+            },
         ],
         "demo-cross-disciplinary": [
-            {"id": 3001, "no": "AI101", "name": "人工智能导论", "teachers": "陈教授", "available": True},
-            {"id": 3002, "no": "DS101", "name": "数据科学基础", "teachers": "周老师", "available": True},
-            {"id": 3003, "no": "RO101", "name": "机器人入门", "teachers": "吴老师", "available": False},
-            {"id": 3004, "no": "CY101", "name": "网络安全基础", "teachers": "郑老师", "available": True},
+            {
+                "id": 3001,
+                "no": "AI101",
+                "name": "人工智能导论",
+                "teachers": "陈教授",
+                "credits": 2.0,
+                "courseTypeName": "交叉融合课",
+                "campusName": "临港校区",
+                "scheduled": True,
+                "available": True,
+                "sc": 44,
+                "lc": 60,
+                "schedules": [
+                    {"weekday": 1, "start_unit": 6, "end_unit": 7, "weeks": list(range(1, 17)), "week_text": "1-16周", "room": "信息楼401"},
+                ],
+            },
+            {
+                "id": 3002,
+                "no": "DS101",
+                "name": "数据科学基础",
+                "teachers": "周老师",
+                "credits": 2.0,
+                "courseTypeName": "交叉融合课",
+                "campusName": "临港校区",
+                "scheduled": True,
+                "available": True,
+                "sc": 38,
+                "lc": 45,
+                "schedules": [
+                    {"weekday": 3, "start_unit": 6, "end_unit": 7, "weeks": list(range(1, 16, 2)), "week_text": "1-15周(单)", "room": "信息楼203"},
+                ],
+            },
+            {
+                "id": 3003,
+                "no": "RO101",
+                "name": "机器人入门",
+                "teachers": "吴老师",
+                "credits": 2.0,
+                "courseTypeName": "交叉融合课",
+                "campusName": "临港校区",
+                "scheduled": True,
+                "available": False,
+                "sc": 40,
+                "lc": 40,
+                "schedules": [
+                    {"weekday": 5, "start_unit": 8, "end_unit": 9, "weeks": list(range(1, 17)), "week_text": "1-16周", "room": "工程中心101"},
+                ],
+            },
+            {
+                "id": 3004,
+                "no": "CY101",
+                "name": "网络安全基础",
+                "teachers": "郑老师",
+                "credits": 2.0,
+                "courseTypeName": "交叉融合课",
+                "campusName": "临港校区",
+                "scheduled": True,
+                "available": True,
+                "sc": 29,
+                "lc": 50,
+                "schedules": [
+                    {"weekday": 5, "start_unit": 3, "end_unit": 4, "weeks": list(range(2, 17, 2)), "week_text": "2-16周(双)", "room": "信息楼305"},
+                ],
+            },
         ],
     }
 
@@ -213,7 +444,7 @@ class CourseElectClient:
         session before data.action is requested for that profile.
         """
         if self.demo:
-            return self._DEMO_COURSES.get(e_id, [])
+            return [copy.deepcopy(c) for c in self._DEMO_COURSES.get(e_id, [])]
         if semester_info is None:
             semester_info = self.get_semester_info(e_id)
         resp = self._eams_request(
@@ -261,7 +492,30 @@ class CourseElectClient:
                 params[key] = value
         if not params:
             raise Exception("Failed to get semester info.")
+        elected_ids, taked_lessons = parse_default_page_elected(resp.text)
+        self._election_context[e_id] = {
+            "elected_ids": elected_ids,
+            "taked_lessons": taked_lessons,
+        }
         return params
+
+    def get_elected_ids(self, e_id: str) -> set[str]:
+        """Return already-elected lesson IDs cached from defaultPage.action."""
+        if self.demo:
+            return {str(c["id"]) for c in self._DEMO_ELECTED_COURSES}
+        ctx = self._election_context.get(e_id)
+        if not ctx:
+            return set()
+        return set(ctx.get("elected_ids", ()))
+
+    def get_elected_courses(self, e_id: str) -> list[dict]:
+        """Return already-elected courses from defaultPage.action."""
+        if self.demo:
+            return [copy.deepcopy(c) for c in self._DEMO_ELECTED_COURSES]
+        if e_id not in self._election_context:
+            self.get_semester_info(e_id)
+        ctx = self._election_context.get(e_id, {})
+        return [copy.deepcopy(c) for c in ctx.get("taked_lessons", [])]
 
     def get_courses_status(self, params: dict) -> dict:
         """Get courses status."""
@@ -373,9 +627,20 @@ class CourseElectClient:
                 msg = simplified_msg
         if "已经选过" in msg:
             return [course_id, msg, True, False]
+        not_open_words = (
+            "不开放",
+            "未开放",
+            "尚未开放",
+            "未开始",
+            "尚未开始",
+            "不在选课时间",
+            "非选课时间",
+        )
         failed_words = ["上限", "已满", "已达", "已经达到", "冲突"]
         error_words = (
-            ["失败", "错误", "fail", "error", "503", "过快点击"] + failed_words
+            ["失败", "错误", "fail", "error", "503", "过快点击"]
+            + list(not_open_words)
+            + failed_words
         )
         succeeded = not any(i in msg for i in error_words)
         retry = not (any(i in msg for i in failed_words) or succeeded)

@@ -57,6 +57,11 @@
         `/courses?election_id=${encodeURIComponent(electionId)}&check_availability=${checkAvailability}`
       );
     },
+    electedCourses(electionId) {
+      return this.get(
+        `/elected-courses?election_id=${encodeURIComponent(electionId)}`
+      );
+    },
     syncTime() {
       return this.post("/sync-time");
     },
@@ -82,7 +87,7 @@
       return this.post("/demo", { enabled });
     },
 
-    connectWebSocket(onMessage) {
+    connectWebSocket(onMessage, onStatusChange) {
       if (this.reconnectTimer) {
         clearTimeout(this.reconnectTimer);
         this.reconnectTimer = null;
@@ -98,6 +103,11 @@
           oldWs.close();
         } catch (e) {}
       }
+      const notifyStatus = (status) => {
+        if (typeof onStatusChange === "function") {
+          onStatusChange(status);
+        }
+      };
       const protocol = window.location.protocol === "https:" ? "wss" : "ws";
       const ws = new WebSocket(`${protocol}://${window.location.host}/ws`);
       ws.onopen = () => {
@@ -106,6 +116,7 @@
           clearTimeout(this.reconnectTimer);
           this.reconnectTimer = null;
         }
+        notifyStatus("connected");
       };
       ws.onmessage = (ev) => {
         if (this.ws !== ws) return;
@@ -119,14 +130,17 @@
       ws.onclose = () => {
         if (this.ws !== ws) return;
         this.ws = null;
+        notifyStatus("disconnected");
         if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
         this.reconnectTimer = setTimeout(() => {
           this.reconnectTimer = null;
-          this.connectWebSocket(onMessage);
+          this.connectWebSocket(onMessage, onStatusChange);
         }, 2000);
       };
       ws.onerror = (err) => {
+        if (this.ws !== ws) return;
         console.error("WS error", err);
+        notifyStatus("error");
       };
       this.ws = ws;
     },

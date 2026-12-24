@@ -1,11 +1,60 @@
 import socket
 import threading
 import time
+from pathlib import Path
 
 import uvicorn
 import webview
 
 from backend.api import app
+
+
+class DesktopApi:
+    """JS-callable bridge exposed to the pywebview frontend."""
+
+    def __init__(self):
+        self._window = None
+
+    def save_file(
+        self,
+        default_filename: str,
+        content: str,
+        file_types: list[str] | None = None,
+    ) -> dict:
+        if self._window is None:
+            return {"ok": False, "error": "窗口未就绪"}
+        types_tuple = (
+            tuple(file_types)
+            if file_types
+            else (
+                "JSON 文件 (*.json)",
+                "Markdown 文件 (*.md)",
+                "所有文件 (*.*)",
+            )
+        )
+        try:
+            result = self._window.create_file_dialog(
+                webview.SAVE_DIALOG,
+                save_filename=default_filename,
+                file_types=types_tuple,
+            )
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+        if not result:
+            return {"ok": False, "cancelled": True}
+
+        target_path = result[0] if isinstance(result, (list, tuple)) else result
+        if not target_path:
+            return {"ok": False, "cancelled": True}
+
+        try:
+            path = Path(str(target_path))
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(str(content), encoding="utf-8")
+            return {"ok": True, "path": str(path)}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
 
 
 def find_free_port() -> int:
@@ -55,13 +104,17 @@ def main():
     except RuntimeError as e:
         print(f"启动失败: {e}", flush=True)
         return
+    webview.settings["ALLOW_DOWNLOADS"] = True
+    desktop_api = DesktopApi()
     window = webview.create_window(
         "Course Elect Terminal",
         f"http://127.0.0.1:{port}",
         width=1400,
         height=900,
         min_size=(1100, 700),
+        js_api=desktop_api,
     )
+    desktop_api._window = window
     webview.start()
 
 

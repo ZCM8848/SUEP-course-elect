@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Literal
 
 
@@ -11,12 +11,16 @@ class CourseNode(BaseModel):
     no: str = ""
     teachers: str = ""
     election_id: str = ""
+    election_name: str = ""
+    schedules: list[dict] = Field(default_factory=list)
+    schedule_text: str = ""
     task_id: str = ""
 
 
 class GroupNode(BaseModel):
     type: Literal["group"]
     op: Literal["sequence", "all", "any"]
+    label: str = ""
     children: list[GroupNode | CourseNode]
     task_id: str = ""
 

@@ -2,6 +2,39 @@
 
 An automation tool for SUEP course selection, available as a desktop GUI app or a CLI script.
 
+## Screenshots
+
+### Workspace: Control Deck, Batch Course List & Task Tree
+
+![Workspace showing Demo mode, scheduled control deck, batch course selection with conflict badges, and task hierarchy](docs/screenshots/workspace.png)
+
+### 13-Period Weekly Timetable Preview & Conflict Highlighting
+
+![13-period SUEP timetable showing already-elected courses, concurrent tasks, ANY backup group, and red conflict preview](docs/screenshots/timetable.png)
+
+## Key GUI Features
+
+- **Side-by-side workspace**: Course list and task tree editor sit side-by-side on wide screens (`≥ 1080px`) with a collapsible login panel and live WebSocket status indicator.
+- **Batch course selection & filtering**:
+  - Multi-select checkboxes with filtered Select-All (indeterminate state supported) and `Shift+Click` range selection.
+  - Column sorting, live capacity counts (`selected/limit`), `Only available` and `Hide conflicts` filters, and `Already in task` / `Already elected` badges.
+  - One-click batch actions: **Add concurrent**, **Pack as ANY (backup) / ALL / SEQ**, or **Add directly to pinned target group**.
+- **Visual task tree editor**:
+  - Explicit semantic badges for `ALL` (fail-fast AND), `ANY` (stop-on-first-success OR), `SEQ` (sequential), and top-level concurrent thread tags (`T1`, `T2`, ...).
+  - Group renaming (inline edit), collapse/expand, empty-group dropzone, live thread expression preview, `Ctrl+Z` undo stack, two-click clear confirmation, and execution-time edit locking.
+  - **Export & Import course plans**: Export to re-importable `.json` (tasks + params + conflict summary) or readable `.md` (hierarchy + Mon–Sun weekly overview), with a native Windows Save dialog inside the desktop app.
+- **13-period weekly timetable preview & conflict detection**:
+  - Calibrated to real SUEP EAMS conventions: **13 periods** (`上午 1–5 / 下午 6–9 / 晚上 10–13`), 53-char 1-indexed `weekState` bitmasks, `weekStateDigest`, and `尚未排课` for unscheduled courses.
+  - Automatically loads already-elected courses embedded in `defaultPage.action` (`electedIds["l<id>"]` and `takedLessonsStr`) with zero extra requests.
+  - Distinguishes **hard conflicts** (red, including conflicts with already-elected courses even inside an `ANY` group) from **mutually exclusive backups** (same `ANY` group, shown side-by-side in green without false red alerts).
+  - Supports week filtering (`All / Odd / Even / Week N`), weekend toggle, checked-course previews, and hover previews; clicking blocks jumps to the task node or course row.
+- **Accurate timed selection & Demo mode**:
+  - Explicit `Immediate` vs `Scheduled` modes; countdown stays at `00:00:00.000` until `Start` is pressed.
+  - Incremental `+1m`, `+5m`, and `Next hour` buttons.
+  - **Second-boundary HTTP `Date` probing**: sends a short burst of lightweight `HEAD` probes to catch the `T → T + 1` tick, reducing quantization error from `0–1000ms` to ~`30–60ms` (with safe midpoint fallback).
+  - Hardened recognition of not-open popups (e.g. `当前选课不开放` regardless of colon style) as retryable failures.
+  - Demo mode simulates selection without touching EAMS; exiting Demo mode automatically stops active Demo tasks and clears all Demo courses from the task tree.
+
 ## Usage
 
 ### Desktop GUI (recommended)
@@ -48,7 +81,7 @@ docker-compose up
 
 ### GUI
 
-All settings are persisted in `config.json` via the web interface.
+All settings are persisted in `config.json` (in the OS user data directory) via the web interface. Minimum allowed `interval` is **`0.5s`** and minimum `threads_interval` is **`0.1s`**.
 
 ### CLI (`envconfig.py`)
 
@@ -60,8 +93,8 @@ All settings are persisted in `config.json` via the web interface.
 | check_course_availability | Check course availability when listing courses                             |
 | sheet_format              | The format of the exported sheet (`tsv` or `xlsx`, leave blank to disable) |
 | default_courses_exps      | The default courses expressions                                            |
-| interval                  | The interval between two requests (in seconds)                             |
-| threads_interval          | The interval between two threads (in seconds)                              |
+| interval                  | The interval between two requests (in seconds, min `0.5`)                  |
+| threads_interval          | The interval between two threads (in seconds, min `0.1`)                   |
 
 ## Task tree and course expressions
 
@@ -93,7 +126,7 @@ courses_exps = {
 
 ### Timed selection
 
-The GUI supports scheduled course selection: sync the server time, set a target time, and the task will automatically start at that moment.
+The GUI supports scheduled course selection: click **Sync Time** (second-boundary `HEAD` probing against the EAMS `Date` header), switch to **Scheduled** mode, set a target time (or use `+1m` / `+5m` / `Next hour`), and click **Start**. The countdown stays at `00:00:00.000` until started and resumes automatically after refreshing the page.
 
 ## Connecting to the course selection platform
 

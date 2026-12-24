@@ -24,7 +24,11 @@
       <div class="status-bar">
         <div class="status-item">
           <span id="demo-badge" class="badge badge-orange hidden">DEMO</span>
-          <button id="btn-demo-toggle" class="btn btn-ghost">开启 Demo 模式</button>
+          <button id="btn-demo-toggle" type="button" class="btn btn-ghost">开启 Demo 模式</button>
+        </div>
+        <div class="status-item ws-status" id="ws-status" title="实时日志连接状态">
+          <span class="ws-dot"></span>
+          <span class="ws-text">连接中</span>
         </div>
         <div class="status-item">
           <span id="status-dot" class="status-dot offline"></span>
@@ -36,157 +40,276 @@
 
     <div class="layout">
       <main class="content" id="main-content">
-        <!-- Login + Task params -->
-        <div class="grid-2">
-          <section class="panel">
+        <!-- Top Control Deck -->
+        <div class="top-deck">
+          <section class="panel auth-panel">
             <div class="panel-header">
-              <div class="panel-title">身份认证</div>
-              <span id="login-badge" class="badge badge-red">未登录</span>
+              <div class="flex-row gap-2">
+                <div class="panel-title">身份认证</div>
+                <span id="login-badge" class="badge badge-red">未登录</span>
+              </div>
+              <button id="btn-toggle-auth" type="button" class="btn btn-ghost btn-xs" title="折叠/展开认证面板">收起</button>
             </div>
-            <div class="panel-body">
-              <div class="form-row">
-                <label class="form-label">学号</label>
-                <input id="username" class="input" type="text" placeholder="202xxxxx">
+            <div class="panel-body" id="auth-body">
+              <form id="login-form" autocomplete="off">
+                <div class="grid-2 compact-grid">
+                  <div class="form-row">
+                    <label class="form-label" for="username">学号</label>
+                    <input id="username" class="input" type="text" placeholder="202xxxxx">
+                  </div>
+                  <div class="form-row">
+                    <label class="form-label" for="password">密码</label>
+                    <input id="password" class="input" type="password" placeholder="IDS 密码">
+                  </div>
+                </div>
+                <div class="auth-options">
+                  <label class="inline-check">
+                    <input id="remember-username" type="checkbox" checked>
+                    记住学号
+                  </label>
+                  <label class="inline-check" title="遇到 SSL 证书错误时可取消勾选">
+                    <input id="verify-ssl" type="checkbox" checked>
+                    验证 SSL 证书
+                  </label>
+                </div>
+                <div class="flex-row">
+                  <button id="btn-login" type="submit" class="btn btn-primary grow">登录</button>
+                  <button id="btn-logout" type="button" class="btn btn-ghost">退出</button>
+                </div>
+              </form>
+            </div>
+          </section>
+
+          <div class="top-right-stack">
+            <section class="panel params-panel">
+              <div class="panel-header">
+                <div class="panel-title">任务参数</div>
+                <span class="text-muted text-xs">运行或定时期间参数自动锁定</span>
               </div>
-              <div class="form-row">
-                <label class="form-label">密码</label>
-                <input id="password" class="input" type="password" placeholder="IDS 密码">
+              <div class="panel-body compact-body">
+                <div class="grid-3 compact-grid">
+                  <div class="form-row">
+                    <label class="form-label" for="interval">请求间隔 (秒) <span class="hint-inline">≥0.5s</span></label>
+                    <input id="interval" class="input" type="number" value="5" min="0.5" step="0.1">
+                  </div>
+                  <div class="form-row">
+                    <label class="form-label" for="threads-interval">线程间隔 (秒) <span class="hint-inline">≥0.1s</span></label>
+                    <input id="threads-interval" class="input" type="number" value="0.5" min="0.1" step="0.1">
+                  </div>
+                  <div class="form-row">
+                    <label class="form-label" for="max-retries">最大重试 <span class="hint-inline">0=无限</span></label>
+                    <input id="max-retries" class="input" type="number" value="0" min="0" step="1" title="0 为无限重试">
+                  </div>
+                </div>
               </div>
-              <div class="form-row">
-                <label class="form-label" style="display:flex;align-items:center;gap:6px;cursor:pointer;">
-                  <input id="remember-username" type="checkbox" checked>
-                  记住学号
+            </section>
+
+            <section class="panel countdown-section">
+              <div class="panel-header flex-wrap gap-2">
+                <div class="flex-row gap-2">
+                  <div class="panel-title">执行控制 & 倒计时</div>
+                  <div class="mode-switch" role="group" aria-label="启动模式">
+                    <button id="mode-immediate" type="button" class="mode-btn active">立即开始</button>
+                    <button id="mode-scheduled" type="button" class="mode-btn">定时开始</button>
+                  </div>
+                  <span id="countdown-state-pill" class="badge badge-cyan">立即模式</span>
+                </div>
+                <div class="flex-row gap-2">
+                  <button id="btn-sync" type="button" class="btn btn-cyan btn-sm">同步时间</button>
+                  <button id="btn-start" type="button" class="btn btn-primary btn-sm">开始</button>
+                  <button id="btn-stop" type="button" class="btn btn-danger btn-sm" disabled>停止</button>
+                </div>
+              </div>
+              <div class="panel-body compact-body">
+                <div class="countdown-compact">
+                  <div class="countdown-grid" id="countdown-grid">
+                    <div class="cd-digit" id="countdown-h">00</div>
+                    <div class="cd-sep">:</div>
+                    <div class="cd-digit" id="countdown-m">00</div>
+                    <div class="cd-sep">:</div>
+                    <div class="cd-digit cd-with-ms">
+                      <span id="countdown-s">00</span>
+                      <span id="countdown-ms" class="countdown-ms">.000</span>
+                    </div>
+                    <div class="cd-label">Hours</div>
+                    <div></div>
+                    <div class="cd-label">Minutes</div>
+                    <div></div>
+                    <div class="cd-label">Seconds</div>
+                  </div>
+                  <div class="countdown-side">
+                    <div class="countdown-meta">
+                      <span>目标服务器: <strong id="target-time" class="text-orange">--</strong></span>
+                      <span>本地偏移: <strong id="time-offset" class="text-cyan">未同步</strong></span>
+                      <span>预计触发: <strong id="local-trigger" class="text-cyan">--</strong></span>
+                    </div>
+                    <div id="immediate-hint" class="immediate-hint">
+                      立即模式：点击「开始」将立刻并发执行下方任务线程
+                    </div>
+                    <div id="target-time-controls" class="target-controls hidden">
+                      <input id="input-target" class="input target-input" type="datetime-local" step="1">
+                      <button id="btn-preset-1m" type="button" class="btn btn-ghost btn-xs">+1分</button>
+                      <button id="btn-preset-5m" type="button" class="btn btn-ghost btn-xs">+5分</button>
+                      <button id="btn-preset-hour" type="button" class="btn btn-ghost btn-xs">下个整点</button>
+                      <button id="btn-clear-target" type="button" class="btn btn-ghost btn-xs">清空</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </section>
+          </div>
+        </div>
+
+        <!-- Side-by-Side Workspace -->
+        <div class="workspace-split">
+          <!-- Course list -->
+          <section class="panel workspace-panel">
+            <div class="panel-header flex-wrap gap-2">
+              <div class="panel-title">课程列表</div>
+              <div class="flex-row gap-2">
+                <label class="inline-check">
+                  <input id="check-availability" type="checkbox" checked>
+                  检查容量
                 </label>
+                <button id="btn-refresh-elections" type="button" class="btn btn-cyan btn-sm">刷新批次</button>
               </div>
-              <div class="form-row">
-                <label class="form-label" style="display:flex;align-items:center;gap:6px;cursor:pointer;">
-                  <input id="verify-ssl" type="checkbox" checked>
-                  验证 SSL 证书（遇到证书错误可取消勾选）
+            </div>
+            <div class="panel-body workspace-body">
+              <div id="election-tabs" class="election-tabs">
+                <div class="text-muted">请先刷新选课批次</div>
+              </div>
+              <div class="course-toolbar">
+                <div class="search-wrap">
+                  <input id="course-search" class="input" type="text" placeholder="搜索 ID / 编号 / 名称 / 教师">
+                  <button id="btn-clear-search" type="button" class="search-clear hidden" title="清除搜索">×</button>
+                </div>
+                <label class="inline-check">
+                  <input id="filter-only-available" type="checkbox">
+                  仅看有容量
                 </label>
+                <label class="inline-check">
+                  <input id="filter-hide-conflicts" type="checkbox">
+                  隐藏冲突课
+                </label>
+                <span id="course-selection-summary" class="text-muted text-xs toolbar-summary">0 / 0 门</span>
               </div>
-              <div class="flex-row">
-                <button id="btn-login" class="btn btn-primary grow">登录</button>
-                <button id="btn-logout" class="btn btn-ghost">退出</button>
+              <div class="course-table-wrap">
+                <table class="course-table" id="course-table">
+                  <thead>
+                    <tr>
+                      <th class="col-check">
+                        <input id="course-select-all" type="checkbox" title="全选/取消全选当前筛选结果">
+                      </th>
+                      <th class="sortable" data-sort="id">ID</th>
+                      <th class="sortable" data-sort="no">编号</th>
+                      <th class="sortable" data-sort="name">名称</th>
+                      <th class="sortable" data-sort="teachers">教师</th>
+                      <th>上课时间</th>
+                      <th class="sortable" data-sort="available">容量 / 状态</th>
+                    </tr>
+                  </thead>
+                  <tbody id="course-tbody">
+                    <tr>
+                      <td colspan="7" class="text-muted" style="text-align: center;">请先选择选课批次</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <div id="course-batch-bar" class="batch-bar">
+                <span id="batch-selected-count" class="batch-count">已勾选 0 门</span>
+                <div class="batch-actions">
+                  <button id="btn-add-to-target" type="button" class="btn btn-cyan btn-sm hidden" disabled>加入目标组 (0)</button>
+                  <button id="btn-add-concurrent" type="button" class="btn btn-primary btn-sm" disabled>+ 并发添加 (0)</button>
+                  <button id="btn-pack-any" type="button" class="btn btn-green btn-sm" disabled>打包 ANY 备选 (0)</button>
+                  <button id="btn-pack-all" type="button" class="btn btn-ghost btn-sm" disabled>打包 ALL</button>
+                  <button id="btn-pack-seq" type="button" class="btn btn-ghost btn-sm" disabled>打包 SEQ</button>
+                  <button id="btn-clear-selection" type="button" class="btn btn-ghost btn-sm" disabled>取消勾选</button>
+                </div>
               </div>
             </div>
           </section>
 
-          <section class="panel">
-            <div class="panel-header">
-              <div class="panel-title">任务参数</div>
-            </div>
-            <div class="panel-body">
-              <div class="grid-3">
-                <div class="form-row">
-                  <label class="form-label">请求间隔 (秒)</label>
-                  <input id="interval" class="input" type="number" value="5" min="1">
-                </div>
-                <div class="form-row">
-                  <label class="form-label">线程间隔 (秒)</label>
-                  <input id="threads-interval" class="input" type="number" value="0.5" min="0.1" step="0.1">
-                </div>
-                <div class="form-row">
-                  <label class="form-label">最大重试次数</label>
-                  <input id="max-retries" class="input" type="number" value="0" min="0" title="0 为无限重试">
-                </div>
+          <!-- Tree panel -->
+          <section class="panel workspace-panel">
+            <div class="panel-header flex-wrap gap-2">
+              <div class="flex-row gap-2 flex-wrap">
+                <div class="panel-title">任务层级</div>
+                <span id="tree-lock-badge" class="badge badge-orange hidden">执行中 · 已锁定</span>
+                <span id="tree-stats" class="tree-stats"></span>
               </div>
+              <div class="flex-row flex-wrap gap-2">
+                <button id="btn-add-any" type="button" class="btn btn-green btn-sm">+ ANY 备选</button>
+                <button id="btn-add-all" type="button" class="btn btn-cyan btn-sm">+ ALL 全选</button>
+                <button id="btn-add-seq" type="button" class="btn btn-ghost btn-sm">+ SEQ 顺序</button>
+                <button id="btn-undo-tasks" type="button" class="btn btn-ghost btn-sm" title="撤销上一步 (Ctrl+Z)" disabled>撤销</button>
+                <button id="btn-import-plan" type="button" class="btn btn-ghost btn-sm" title="从 JSON 文件导入选课方案">导入方案</button>
+                <input id="import-plan-input" type="file" accept=".json,application/json" class="hidden">
+                <div class="dropdown-wrap">
+                  <button id="btn-export-menu" type="button" class="btn btn-cyan btn-sm" aria-haspopup="true" aria-expanded="false">导出方案 ▾</button>
+                  <div id="export-menu" class="dropdown-menu hidden" role="menu">
+                    <button id="btn-export-json" type="button" class="dropdown-item" role="menuitem">导出方案 (.json，可导入)</button>
+                    <button id="btn-export-md" type="button" class="dropdown-item" role="menuitem">导出可读清单 (.md)</button>
+                  </div>
+                </div>
+                <button id="btn-clear-tasks" type="button" class="btn btn-ghost btn-sm">清空</button>
+              </div>
+            </div>
+            <div class="panel-body workspace-body">
+              <div class="tree-legend">
+                <span>顶层节点<strong>并行抢课</strong></span>
+                <span class="legend-sep">·</span>
+                <span><strong class="text-cyan">ALL</strong> 全选(一败即停)</span>
+                <span class="legend-sep">·</span>
+                <span><strong class="text-green">ANY</strong> 备选(一成即停)</span>
+                <span class="legend-sep">·</span>
+                <span><strong class="text-secondary">SEQ</strong> 顺序(逐个执行)</span>
+              </div>
+              <div id="tree-panel" class="tree-panel">
+                <div class="tree-empty-state">暂无任务节点</div>
+              </div>
+              <div id="tree-expression-preview" class="tree-expr-preview hidden"></div>
             </div>
           </section>
         </div>
 
-        <!-- Countdown -->
-        <section class="panel countdown-section">
-          <div class="panel-header">
-            <div class="panel-title">任务倒计时</div>
-            <div class="flex-row">
-              <button id="btn-sync" class="btn btn-cyan">同步服务器时间</button>
-              <button id="btn-start" class="btn btn-primary">开始</button>
-              <button id="btn-stop" class="btn btn-danger">停止</button>
+        <!-- Timetable Preview -->
+        <section class="panel" id="timetable-panel">
+          <div class="panel-header flex-wrap gap-2">
+            <div class="flex-row gap-2 flex-wrap">
+              <div class="panel-title">课程表预览</div>
+              <span id="timetable-conflict-summary" class="timetable-conflict-summary summary-muted">未添加课程任务</span>
             </div>
-          </div>
-          <div class="panel-body">
-            <div class="countdown-grid">
-              <div class="cd-digit" id="countdown-h">00</div>
-              <div class="cd-sep">:</div>
-              <div class="cd-digit" id="countdown-m">00</div>
-              <div class="cd-sep">:</div>
-              <div class="cd-digit cd-with-ms">
-                <span id="countdown-s">00</span>
-                <span id="countdown-ms" class="countdown-ms">.000</span>
-              </div>
-              <div class="cd-label">Hours</div>
-              <div></div>
-              <div class="cd-label">Minutes</div>
-              <div></div>
-              <div class="cd-label">Seconds</div>
-            </div>
-            <div class="countdown-meta">
-              <span>目标服务器时间: <strong id="target-time" class="text-orange">--</strong></span>
-              <span>本地偏移: <strong id="time-offset" class="text-cyan">--</strong></span>
-              <span>预计本地触发: <strong id="local-trigger" class="text-cyan">--</strong></span>
-            </div>
-            <div class="form-row" style="margin-top: 14px; margin-bottom: 0;">
-              <label class="form-label">设定目标时间</label>
-              <input id="input-target" class="input" type="datetime-local" step="1" style="max-width: 280px;">
-            </div>
-          </div>
-        </section>
-
-        <!-- Course list -->
-        <section class="panel">
-          <div class="panel-header">
-            <div class="panel-title">课程列表</div>
-            <div class="flex-row">
-              <label class="form-label" style="margin: 0; display: flex; align-items: center; gap: 6px; cursor: pointer;">
-                <input id="check-availability" type="checkbox" checked>
-                检查容量
+            <div class="timetable-controls">
+              <select id="timetable-week-filter" class="timetable-select" title="按周次筛选课表">
+                <option value="all">全部周</option>
+                <option value="odd">单周</option>
+                <option value="even">双周</option>
+              </select>
+              <label class="inline-check">
+                <input id="timetable-show-elected" type="checkbox" checked>
+                显示已选课
               </label>
-              <button id="btn-refresh-elections" class="btn btn-cyan">刷新批次</button>
-              <button id="btn-add-course-node" class="btn btn-primary" disabled>添加选中课程到任务</button>
+              <label class="inline-check">
+                <input id="timetable-show-checked" type="checkbox" checked>
+                预览已勾选
+              </label>
+              <label class="inline-check">
+                <input id="timetable-show-weekend" type="checkbox">
+                显示周末
+              </label>
+              <button id="btn-toggle-timetable" type="button" class="btn btn-ghost btn-xs">收起</button>
             </div>
           </div>
-          <div class="panel-body">
-            <div id="election-tabs" class="election-tabs">
-              <div class="text-muted">请先刷新选课批次</div>
-            </div>
-            <div class="course-toolbar flex-row" style="margin-bottom: 12px;">
-              <input id="course-search" class="input" type="text" placeholder="搜索课程编号 / 名称 / 教师" style="max-width: 320px;">
-            </div>
-            <div class="course-table-wrap">
-              <table class="course-table" id="course-table">
-                <thead>
-                  <tr>
-                    <th>ID</th>
-                    <th>编号</th>
-                    <th>名称</th>
-                    <th>教师</th>
-                    <th>状态</th>
-                  </tr>
-                </thead>
-                <tbody id="course-tbody">
-                  <tr>
-                    <td colspan="5" class="text-muted" style="text-align: center;">请先选择选课批次</td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </section>
-
-        <!-- Tree panel -->
-        <section class="panel">
-          <div class="panel-header">
-            <div class="panel-title">任务层级</div>
-            <div class="flex-row" style="flex-wrap: wrap; gap: 6px;">
-              <button id="btn-add-all" class="btn btn-cyan">+ All（与）</button>
-              <button id="btn-add-any" class="btn btn-cyan">+ Any（或）</button>
-              <button id="btn-add-seq" class="btn btn-cyan">+ Sequence（顺序）</button>
-              <button id="btn-clear-tasks" class="btn btn-ghost">清空</button>
-            </div>
-          </div>
-          <div class="panel-body">
-            <div id="tree-panel" class="tree-panel">
-              <div class="text-muted">暂无任务节点</div>
+          <div class="panel-body compact-body" id="timetable-body">
+            <div id="timetable-container" class="timetable-container"></div>
+            <div class="timetable-legend">
+              <span class="tt-legend-item"><i class="tt-swatch tt-sw-elected"></i>已选课程</span>
+              <span class="tt-legend-item"><i class="tt-swatch tt-sw-task"></i>任务课程</span>
+              <span class="tt-legend-item"><i class="tt-swatch tt-sw-any"></i>ANY 备选组</span>
+              <span class="tt-legend-item"><i class="tt-swatch tt-sw-conflict"></i>时间冲突</span>
+              <span class="tt-legend-item"><i class="tt-swatch tt-sw-checked"></i>已勾选预览</span>
+              <span class="tt-legend-item"><i class="tt-swatch tt-sw-hover"></i>悬停预览</span>
+              <span class="text-muted text-xs" style="margin-left:auto;">点击课表块可定位到任务树或课程列表</span>
             </div>
           </div>
         </section>
@@ -195,9 +318,12 @@
         <section class="panel">
           <div class="panel-header">
             <div class="panel-title">操作日志</div>
-            <button id="btn-clear-log" class="btn btn-ghost">清空</button>
+            <div class="flex-row gap-2">
+              <button id="btn-jump-log-bottom" type="button" class="btn btn-cyan btn-xs hidden">回到底部 ↓</button>
+              <button id="btn-clear-log" type="button" class="btn btn-ghost btn-sm">清空</button>
+            </div>
           </div>
-          <div class="panel-body">
+          <div class="panel-body compact-body">
             <div class="terminal" id="terminal"></div>
           </div>
         </section>
@@ -205,7 +331,10 @@
     </div>
   </div>
 
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
   <script src="js/api.js"></script>
+  <script src="js/schedule.js"></script>
   <script src="js/tree.js"></script>
   <script src="js/countdown.js"></script>
   <script src="js/app.js"></script>

@@ -8,7 +8,7 @@ import requests
 from backend.models import CourseNode, GroupNode
 from ids import SessionExpiredError
 
-MIN_INTERVAL = 1.0
+MIN_INTERVAL = 0.5
 MIN_THREADS_INTERVAL = 0.1
 WARMUP_TTL = 30.0
 
